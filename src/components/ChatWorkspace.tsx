@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  ArrowDown,
   ArrowUp,
   Brain,
   Check,
@@ -199,7 +200,9 @@ export function ChatWorkspace({
   const [sidebarSearch, setSidebarSearch] = useState('');
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const [renameValue, setRenameValue] = useState('');
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [confirmClearChats, setConfirmClearChats] = useState(false);
+  const [showScrollToBottom, setShowScrollToBottom] = useState(false);
 
   const [optionsOpen, setOptionsOpen] = useState(false);
   const [applyPreferences, setApplyPreferences] = useState(true);
@@ -240,6 +243,7 @@ export function ChatWorkspace({
   const abortRef = useRef<AbortController | null>(null);
   const recognitionRef = useRef<SpeechRecognitionInstance | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
 
@@ -319,9 +323,30 @@ export function ChatWorkspace({
     el.style.height = `${Math.min(200, Math.max(44, el.scrollHeight))}px`;
   }, [inputText]);
 
-  const scrollToBottom = useCallback(() => {
-    messagesEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
+  const updateScrollToBottomVisibility = useCallback(() => {
+    const el = scrollContainerRef.current;
+    if (!el) {
+      setShowScrollToBottom(false);
+      return;
+    }
+    const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+    setShowScrollToBottom(distanceFromBottom > 180);
   }, []);
+
+  const scrollToBottom = useCallback(() => {
+    const el = scrollContainerRef.current;
+    if (el) {
+      el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
+    } else {
+      messagesEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
+    }
+    setShowScrollToBottom(false);
+  }, []);
+
+  useEffect(() => {
+    const raf = requestAnimationFrame(updateScrollToBottomVisibility);
+    return () => cancelAnimationFrame(raf);
+  }, [activeSession.id, activeSession.messages.length, isStreaming, updateScrollToBottomVisibility]);
 
   const persistSessionState = useCallback(async (nextSession: ChatSession) => {
     setSessions((prev) => {
@@ -370,6 +395,7 @@ export function ChatWorkspace({
     if (streamingSessionId === id) {
       abortRef.current?.abort();
     }
+    setConfirmDeleteId((curr) => (curr === id ? null : curr));
     const updated = await deleteChatSession(id);
     setSessions(updated);
     if (activeSessionId === id) {
@@ -388,6 +414,7 @@ export function ChatWorkspace({
     setSessions([]);
     setActiveSessionId('');
     setDraftSession(createEmptySession(isEn ? 'New Chat' : 'Neuer Chat'));
+    setConfirmDeleteId(null);
     setConfirmClearChats(false);
   }
 
@@ -1055,6 +1082,7 @@ export function ChatWorkspace({
                 filteredSessions.map((sess) => {
                   const isActive = sess.id === activeSession.id;
                   const isEditingThis = renamingId === sess.id;
+                  const isConfirmingDelete = confirmDeleteId === sess.id;
                   return (
                     <div
                       key={sess.id}
@@ -1092,6 +1120,7 @@ export function ChatWorkspace({
                           type="button"
                           onClick={() => {
                             setActiveSessionId(sess.id);
+                            setConfirmDeleteId(null);
                             setChatError(null);
                             setEditingMessageId(null);
                             if (typeof window !== 'undefined' && window.innerWidth < 768) {
@@ -1104,35 +1133,58 @@ export function ChatWorkspace({
                         </button>
                       )}
 
-                      <div className="flex items-center gap-0.5 opacity-0 group-hover:opacity-100 focus-within:opacity-100 transition-opacity shrink-0">
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setRenamingId(sess.id);
-                            setRenameValue(sess.title);
-                          }}
-                          aria-label={isEn ? 'Rename' : 'Umbenennen'}
-                          className="p-1 text-neutral-400 hover:text-neutral-900 dark:hover:text-white cursor-pointer"
-                        >
-                          <Pencil className="w-3 h-3" />
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => handleExportSession(sess, 'md')}
-                          aria-label={isEn ? 'Export Markdown' : 'Als Markdown exportieren'}
-                          className="p-1 text-neutral-400 hover:text-neutral-900 dark:hover:text-white cursor-pointer"
-                        >
-                          <Download className="w-3 h-3" />
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => void handleDeleteSession(sess.id)}
-                          aria-label={isEn ? 'Delete chat' : 'Chat löschen'}
-                          className="p-1 text-neutral-400 hover:text-rose-600 dark:hover:text-rose-400 cursor-pointer"
-                        >
-                          <Trash2 className="w-3 h-3" />
-                        </button>
-                      </div>
+                      {isConfirmingDelete ? (
+                        <div className="flex items-center gap-1.5 shrink-0 text-[11px]">
+                          <button
+                            type="button"
+                            onClick={() => void handleDeleteSession(sess.id)}
+                            className="px-1.5 py-0.5 rounded bg-rose-600 text-white font-semibold hover:bg-rose-700 cursor-pointer"
+                          >
+                            {isEn ? 'Delete' : 'Löschen'}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setConfirmDeleteId(null)}
+                            className="px-1 py-0.5 text-neutral-500 hover:text-neutral-900 dark:hover:text-white cursor-pointer"
+                          >
+                            {isEn ? 'Cancel' : 'Nein'}
+                          </button>
+                        </div>
+                      ) : (
+                        <div className="flex items-center gap-0.5 opacity-0 group-hover:opacity-100 focus-within:opacity-100 transition-opacity shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setConfirmDeleteId(null);
+                              setRenamingId(sess.id);
+                              setRenameValue(sess.title);
+                            }}
+                            aria-label={isEn ? 'Rename' : 'Umbenennen'}
+                            className="p-1 text-neutral-400 hover:text-neutral-900 dark:hover:text-white cursor-pointer"
+                          >
+                            <Pencil className="w-3 h-3" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleExportSession(sess, 'md')}
+                            aria-label={isEn ? 'Export Markdown' : 'Als Markdown exportieren'}
+                            className="p-1 text-neutral-400 hover:text-neutral-900 dark:hover:text-white cursor-pointer"
+                          >
+                            <Download className="w-3 h-3" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setConfirmClearChats(false);
+                              setConfirmDeleteId(sess.id);
+                            }}
+                            aria-label={isEn ? 'Delete chat' : 'Chat löschen'}
+                            className="p-1 text-neutral-400 hover:text-rose-600 dark:hover:text-rose-400 cursor-pointer"
+                          >
+                            <Trash2 className="w-3 h-3" />
+                          </button>
+                        </div>
+                      )}
                     </div>
                   );
                 })
@@ -1289,8 +1341,13 @@ export function ChatWorkspace({
           )}
 
           {/* Conversation Scroll Container */}
-          <div className="flex-1 min-h-0 overflow-y-auto px-4 sm:px-6 py-6">
-            <div className="max-w-3xl mx-auto space-y-6">
+          <div className="relative flex-1 min-h-0 flex flex-col">
+            <div
+              ref={scrollContainerRef}
+              onScroll={updateScrollToBottomVisibility}
+              className="flex-1 min-h-0 overflow-y-auto px-4 sm:px-6 py-6"
+            >
+              <div className="max-w-3xl mx-auto space-y-6">
               {activeSession.messages.length === 0 ? (
                 <div className="pt-6 sm:pt-12 space-y-8">
                   <div className="space-y-2">
@@ -1662,6 +1719,20 @@ export function ChatWorkspace({
               )}
               <div ref={messagesEndRef} />
             </div>
+          </div>
+
+            {showScrollToBottom && activeSession.messages.length > 0 && (
+              <div className="pointer-events-none absolute bottom-3 inset-x-0 flex justify-center z-20 px-4">
+                <button
+                  type="button"
+                  onClick={scrollToBottom}
+                  className="pointer-events-auto inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full border border-neutral-300 dark:border-neutral-700 bg-white/95 dark:bg-[#0D131E]/95 backdrop-blur-xs shadow-md text-xs font-medium text-neutral-800 dark:text-neutral-100 hover:border-neutral-950 dark:hover:border-white hover:bg-neutral-50 dark:hover:bg-neutral-900 transition-all cursor-pointer"
+                >
+                  <ArrowDown className="w-3.5 h-3.5" />
+                  <span>{isEn ? 'Jump to latest' : 'Ganz nach unten'}</span>
+                </button>
+              </div>
+            )}
           </div>
 
           {/* Bottom Composer */}
