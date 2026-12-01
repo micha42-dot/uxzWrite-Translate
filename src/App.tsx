@@ -545,7 +545,7 @@ export default function App() {
         )}
 
         <Suspense fallback={null}>
-          {activeTab === 'chat' && (
+          <div className={activeTab === 'chat' ? 'flex-1 flex min-h-0 w-full' : 'hidden'}>
             <ChatWorkspace
               status={status}
               preferences={preferences}
@@ -563,7 +563,7 @@ export default function App() {
                 handleSelectTab('translate');
               }}
             />
-          )}
+          </div>
 
           {activeTab === 'rules' && (
             <PreferencesView

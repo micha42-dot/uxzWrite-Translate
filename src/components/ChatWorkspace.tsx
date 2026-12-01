@@ -1623,13 +1623,13 @@ export function ChatWorkspace({
                             }
                             className="w-full px-3 py-2 flex items-center justify-between gap-2 text-xs font-medium text-neutral-700 dark:text-neutral-300 hover:bg-neutral-100/70 dark:hover:bg-neutral-900/50 cursor-pointer"
                           >
-                            <span className="inline-flex items-center gap-1.5">
+                            <span className="inline-flex items-center gap-1.5 min-w-0">
                               {isCurrentlyStreamingMsg && !eff.content ? (
-                                <Loader2 className="w-3.5 h-3.5 animate-spin text-neutral-500" />
+                                <Loader2 className="w-3.5 h-3.5 animate-spin text-neutral-500 shrink-0" />
                               ) : (
-                                <Brain className="w-3.5 h-3.5 text-neutral-500" />
+                                <Brain className="w-3.5 h-3.5 text-neutral-500 shrink-0" />
                               )}
-                              <span>
+                              <span className="shrink-0 font-medium">
                                 {isCurrentlyStreamingMsg && !eff.content
                                   ? isEn
                                     ? 'Thinking…'
@@ -1638,11 +1638,16 @@ export function ChatWorkspace({
                                     ? 'Thinking Process'
                                     : 'Denkprozess'}
                               </span>
+                              {!reasoningExpanded && eff.reasoning && (
+                                <span className="min-w-0 truncate text-[11px] font-mono text-neutral-400 dark:text-neutral-500 animate-pulse ml-1.5">
+                                  {eff.reasoning.trim().split('\n').pop() || eff.reasoning.slice(-70)}
+                                </span>
+                              )}
                             </span>
                             {reasoningExpanded ? (
-                              <ChevronDown className="w-3.5 h-3.5 text-neutral-400" />
+                              <ChevronDown className="w-3.5 h-3.5 text-neutral-400 shrink-0" />
                             ) : (
-                              <ChevronRight className="w-3.5 h-3.5 text-neutral-400" />
+                              <ChevronRight className="w-3.5 h-3.5 text-neutral-400 shrink-0" />
                             )}
                           </button>
 

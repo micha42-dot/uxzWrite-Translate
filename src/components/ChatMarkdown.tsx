@@ -85,7 +85,7 @@ function renderCitationToken(token: string, sources: ChatSearchSource[] | undefi
   if (!hasAnyValid) return token;
 
   return (
-    <span className="inline-flex flex-wrap items-baseline gap-0.5 mx-0.5 align-baseline">
+    <span className="inline-flex flex-wrap items-center gap-1 mx-1 align-baseline">
       {nums.map((n, idx) => {
         const src = sources[n - 1];
         const safeHref = src ? sanitizeExternalHref(src.url) : null;
@@ -97,6 +97,7 @@ function renderCitationToken(token: string, sources: ChatSearchSource[] | undefi
           );
         }
         const host = getSourceHost(safeHref);
+        const faviconUrl = `https://www.google.com/s2/favicons?domain=${encodeURIComponent(host)}&sz=32`;
         return (
           <a
             key={`${keyPrefix}-${idx}`}
@@ -104,10 +105,18 @@ function renderCitationToken(token: string, sources: ChatSearchSource[] | undefi
             target="_blank"
             rel="noopener noreferrer"
             title={`${src.title} (${host})`}
-            aria-label={`Quelle ${n}: ${src.title}`}
-            className="inline-flex items-center px-1.5 py-0 rounded bg-sky-50 dark:bg-sky-950/60 border border-sky-200 dark:border-sky-800/80 text-[11px] font-mono font-semibold text-sky-700 dark:text-sky-300 underline decoration-sky-400/70 underline-offset-2 hover:bg-sky-600 hover:text-white dark:hover:bg-sky-400 dark:hover:text-neutral-950 hover:border-sky-600 dark:hover:border-sky-400 transition-colors cursor-pointer"
+            aria-label={`Quelle: ${src.title}`}
+            className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md bg-sky-50 dark:bg-sky-950/70 border border-sky-200 dark:border-sky-800/80 text-xs font-medium text-sky-800 dark:text-sky-200 hover:bg-sky-600 hover:text-white dark:hover:bg-sky-500 dark:hover:text-white transition-colors no-underline cursor-pointer align-baseline"
           >
-            [{n}]
+            <img
+              src={faviconUrl}
+              alt=""
+              className="w-3 h-3 rounded-xs shrink-0 object-contain"
+              onError={(e) => {
+                (e.target as HTMLElement).style.display = 'none';
+              }}
+            />
+            <span className="truncate max-w-[140px]">{host}</span>
           </a>
         );
       })}
