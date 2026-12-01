@@ -32,6 +32,8 @@ jobs:
       - name: Build static bundle
         env:
           PAID_MODELS_PASSWORD: ${{ secrets.PAID_MODELS_PASSWORD }}
+          VITE_SUPABASE_URL: ${{ secrets.VITE_SUPABASE_URL }}
+          VITE_SUPABASE_ANON_KEY: ${{ secrets.VITE_SUPABASE_ANON_KEY }}
         run: npm run build
 
       - name: Deploy to Cloudflare Pages
