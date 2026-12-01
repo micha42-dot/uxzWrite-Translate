@@ -69,7 +69,7 @@ See `.env.example` for all optional configuration values (Node server mode suppo
 
 ## Architecture & Deployment Modes
 
-üxz runs in two modes depending on how you host it:
+üxz runs in three modes depending on how you host it:
 
 1. **Full-Stack Node Mode (`npm run dev` / `npm start`)**  
    Requests go through `server.ts`, and user-supplied provider API keys are encrypted with AES-256-GCM inside an `HttpOnly` cookie.
@@ -77,6 +77,17 @@ See `.env.example` for all optional configuration values (Node server mode suppo
    Builds a pure static SPA (`dist/`) that talks directly from the user's browser to your selected provider API (Bring Your Own Key). Ready-to-use workflows are included for:
    - **GitHub Pages** (`.github/workflows/deploy-github-pages.yml`)
    - **Cloudflare Pages** (`.github/workflows/deploy-cloudflare-pages.yml` and `wrangler.toml`)
+3. **Private Team Mode on Cloudflare Pages + Supabase (Free Tier compatible)**  
+   Run a private instance with user login, admin approval gating, **server-side AES-256-GCM API key vault** (so friends/team members never see raw API keys), and per-user Postgres sync (protected by Row-Level Security) for **Glossary & Rules**, **History**, and **Chats**:
+   1. Create a free Supabase project and run `supabase/migrations/001_uxz_private_team.sql` in the SQL Editor.
+   2. Set Edge Function secrets and deploy `uxz-proxy`:
+      ```bash
+      supabase secrets set UXZ_VAULT_SECRET="$(openssl rand -hex 32)"
+      supabase secrets set ALLOWED_ORIGINS="https://your-site.pages.dev"
+      supabase functions deploy uxz-proxy --no-verify-jwt
+      ```
+   3. Set `VITE_SUPABASE_URL` and `VITE_SUPABASE_ANON_KEY` in Cloudflare Pages (or `.env`) and deploy `npm run build` / `dist/`.
+   4. Register the first user account — the database trigger automatically promotes the **very first user** to approved `admin`. Manage shared LLM & Web Search keys in the API Vault and invite/approve members via the **Team & Vault** icon in the top bar. *(Note: On the Supabase Free Plan, projects pause after 7 days with zero database requests and resume within ~1 minute when opened.)*
 
 ```bash
 # Production build
@@ -90,5 +101,5 @@ npm start
 
 ## Privacy & Data Handling
 
-- **No Operator Tracking**: üxz does not include analytics, advertising trackers, or operator telemetry. A dedicated **Privacy & Data Flows** view inside the app explains clearly what is stored locally in your browser (`localStorage` / `sessionStorage`) and what happens when requests are sent.
-- **Hosting & Inference Providers**: Static hosting platforms (such as GitHub Pages or Cloudflare Pages) log standard HTTP access metadata, and text submitted for refinement or translation is sent only to the AI provider or local endpoint you select (with EU options via Mistral AI / Requesty EU and OpenRouter **Zero Data Retention** filtering).
+- **No Operator Tracking**: üxz does not include analytics, advertising trackers, or operator telemetry. A dedicated **Privacy & Data Flows** view inside the app explains clearly what is stored locally in your browser or synced to your private Supabase database.
+- **Hosting & Inference Providers**: Static hosting platforms (such as GitHub Pages or Cloudflare Pages) log standard HTTP access metadata, and text submitted for refinement or translation is sent only to the AI provider or local endpoint you select (with EU options via Mistral AI / Requesty EU and OpenRouter **Zero Data Retention** filtering). In Private Team Mode, provider and search API keys remain strictly server-side inside the Supabase Edge Function & encrypted Postgres vault.

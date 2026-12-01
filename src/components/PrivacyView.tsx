@@ -216,8 +216,14 @@ export function PrivacyView({
             {
               key: 'IndexedDB (uxz_chat_db)',
               desc: isEn
-                ? 'Chat conversations, branches, and thinking transcripts in static browser mode (never written to localStorage; stored in session files in Node server mode).'
-                : 'Chat-Verläufe, Antwort-Varianten und Denkprozesse im statischen Browser-Betrieb (nicht im localStorage; im Server-Modus pro Sitzung gespeichert).',
+                ? 'Chat conversations, branches, and thinking transcripts in static browser mode (never written to localStorage; stored in Postgres in Private Team mode).'
+                : 'Chat-Verläufe, Antwort-Varianten und Denkprozesse im statischen Browser-Betrieb (nicht im localStorage; im Privaten Team-Modus in Postgres pro Konto gespeichert).',
+            },
+            {
+              key: 'Supabase Private Team Mode (uxz_auth_db + Postgres RLS)',
+              desc: isEn
+                ? 'When deployed with Supabase, PKCE session tokens stay in IndexedDB (uxz_auth_db), personal glossary/rules, history, and chats sync per account under Row-Level Security, and team API keys stay AES-256-GCM encrypted in Edge Function server secrets.'
+                : 'Im optionalen Supabase-Team-Modus liegen PKCE-Auth-Tokens in IndexedDB (uxz_auth_db), persönliche Regeln, Verlauf & Chats strikt per RLS pro Konto getrennt in Postgres und gemeinsame API-Keys AES-256-GCM-verschlüsselt im Edge-Function-Vault.',
             },
           ].map((item) => (
             <div

@@ -31,6 +31,15 @@ import {
   idbLoadChatSessions,
   idbSaveChatSession,
 } from './chatStorage';
+import {
+  deleteAdminTeamSecret,
+  getSupabaseClient,
+  invokeSupabaseProxy,
+  isSupabaseConfigured,
+  saveAdminTeamSecret,
+  streamSupabaseProxy,
+  updateAdminTeamSettings,
+} from './supabaseClient';
 import { DEFAULT_STARTER_RULES, DEFAULT_WORKSPACE_SETTINGS } from '../types';
 import type {
   ApiProviderId,
@@ -445,6 +454,11 @@ function maskApiKey(key: string): string {
 }
 
 async function detectBackend(): Promise<boolean> {
+  if (isSupabaseConfigured()) {
+    backendAvailable = false;
+    purgeSensitiveBrowserStorage();
+    return false;
+  }
   if (backendAvailable !== null) return backendAvailable;
   try {
     const res = await fetch('./api/openrouter/status', { method: 'GET' });
@@ -534,6 +548,29 @@ function getReferer(): string {
 }
 
 export async function fetchOpenRouterStatus(): Promise<OpenRouterStatus> {
+  if (isSupabaseConfigured()) {
+    purgeSensitiveBrowserStorage();
+    const res = await invokeSupabaseProxy<OpenRouterStatus>({ action: 'status' });
+    if (!res.ok) {
+      return { ...getStaticStatus(), supabaseMode: true, configured: false };
+    }
+    const data = res.data;
+    if (data.provider && isValidProviderId(data.provider)) {
+      memoryProvider = data.provider;
+    }
+    if (data.model) memoryModelsByProvider[memoryProvider] = data.model;
+    if (data.secondaryModel) memorySecondaryByProvider[memoryProvider] = data.secondaryModel;
+    memoryDualReviewEnabled = Boolean(data.dualReviewEnabled);
+    memoryEnforceZdr = Boolean(data.enforceZdr);
+    if (data.search?.provider && isValidSearchProviderId(data.search.provider)) {
+      memorySearchProvider = data.search.provider;
+    }
+    if (typeof data.search?.searxngUrl === 'string') {
+      memorySearxngUrl = data.search.searxngUrl;
+    }
+    return { ...data, supabaseMode: true };
+  }
+
   const hasBackend = await detectBackend();
   if (hasBackend) {
     const res = await fetch('./api/openrouter/status', {
@@ -865,6 +902,45 @@ export async function saveOpenRouterConfig(params: {
     ? params.provider
     : memoryProvider;
 
+  if (isSupabaseConfigured()) {
+    if (sanitizedKey || (targetProvider === 'custom' && params.customBaseUrl)) {
+      const savedSecret = await saveAdminTeamSecret({
+        kind: 'llm',
+        provider: targetProvider,
+        apiKey: sanitizedKey,
+        customBaseUrl: params.customBaseUrl,
+        defaultModel: params.model,
+      });
+      if (!savedSecret.ok) return { ok: false, error: savedSecret.error };
+    }
+    if (
+      params.provider ||
+      params.model ||
+      params.secondaryModel ||
+      typeof params.dualReviewEnabled === 'boolean' ||
+      typeof params.enforceZdr === 'boolean'
+    ) {
+      const upd = await updateAdminTeamSettings({
+        ...(params.provider ? { activeLlmProvider: targetProvider } : {}),
+        ...(params.model ? { activeLlmModel: params.model } : {}),
+        ...(params.secondaryModel ? { secondaryLlmModel: params.secondaryModel } : {}),
+        ...(typeof params.dualReviewEnabled === 'boolean' ? { dualReviewEnabled: params.dualReviewEnabled } : {}),
+        ...(typeof params.enforceZdr === 'boolean' ? { enforceZdr: params.enforceZdr } : {}),
+      });
+      if (!upd.ok) {
+        // Non-admin member switching model in RAM for their own session
+        if (params.model) {
+          memoryModelsByProvider[targetProvider] = params.model;
+          const st = await fetchOpenRouterStatus();
+          return { ok: true, status: { ...st, model: params.model, provider: targetProvider } };
+        }
+        return { ok: false, error: upd.error };
+      }
+    }
+    const nextStatus = await fetchOpenRouterStatus();
+    return { ok: true, status: nextStatus };
+  }
+
   const hasBackend = await detectBackend();
   if (hasBackend) {
     try {
@@ -983,6 +1059,13 @@ export async function removeOpenRouterKey(providerId?: ApiProviderId): Promise<
   { ok: true; status: OpenRouterStatus } | { ok: false; error: string }
 > {
   const target = providerId || memoryProvider;
+  if (isSupabaseConfigured()) {
+    const del = await deleteAdminTeamSecret(`llm:${target}`);
+    if (!del.ok) return { ok: false, error: del.error };
+    const nextStatus = await fetchOpenRouterStatus();
+    return { ok: true, status: nextStatus };
+  }
+
   delete memoryProviderKeys[target];
   if (target === 'openrouter') {
     memoryKeyInfo = null;
@@ -1023,6 +1106,23 @@ export async function saveSearchConfig(params: {
     typeof params.searxngUrl === 'string' && params.searxngUrl.trim().length > 0
       ? normalizeSearxngBaseUrl(params.searxngUrl)
       : undefined;
+
+  if (isSupabaseConfigured()) {
+    if (cleanKey || (target === 'searxng' && cleanUrl)) {
+      const saved = await saveAdminTeamSecret({
+        kind: 'search',
+        provider: target,
+        apiKey: cleanKey,
+        customBaseUrl: cleanUrl,
+      });
+      if (!saved.ok) return { ok: false, error: saved.error };
+    } else {
+      const upd = await updateAdminTeamSettings({ activeSearchProvider: target });
+      if (!upd.ok) return { ok: false, error: upd.error };
+    }
+    const nextStatus = await fetchOpenRouterStatus();
+    return { ok: true, status: nextStatus };
+  }
 
   const hasBackend = await detectBackend();
   if (hasBackend) {
@@ -1103,6 +1203,13 @@ export async function saveSearchConfig(params: {
 export async function removeSearchKey(
   providerId: SearchProviderId
 ): Promise<{ ok: true; status: OpenRouterStatus } | { ok: false; error: string }> {
+  if (isSupabaseConfigured()) {
+    const del = await deleteAdminTeamSecret(`search:${providerId}`);
+    if (!del.ok) return { ok: false, error: del.error };
+    const nextStatus = await fetchOpenRouterStatus();
+    return { ok: true, status: nextStatus };
+  }
+
   delete memorySearchKeys[providerId];
   if (providerId === 'searxng') {
     memorySearxngUrl = '';
@@ -1288,6 +1395,25 @@ export async function executeWebSearch(
   const cleanQuery = query.trim();
   if (!cleanQuery) return { ok: false, error: 'Leere Suchanfrage.' };
 
+  if (isSupabaseConfigured()) {
+    const res = await invokeSupabaseProxy<{ provider: SearchProviderId; sources: ChatSearchSource[] }>(
+      { action: 'search', query: cleanQuery, maxResults },
+      signal
+    );
+    if (!res.ok) {
+      return {
+        ok: false,
+        error: res.error,
+        notConfigured: res.status === 401 || res.code === 'SEARCH_NOT_CONFIGURED',
+      };
+    }
+    return {
+      ok: true,
+      provider: res.data.provider || memorySearchProvider,
+      sources: res.data.sources ?? [],
+    };
+  }
+
   const hasBackend = await detectBackend();
   if (hasBackend) {
     try {
@@ -1368,6 +1494,15 @@ export async function fetchOpenRouterModels(
     targetProvider,
     baseUrlOverride ?? memoryBaseUrlsByProvider[targetProvider]
   );
+
+  if (isSupabaseConfigured()) {
+    const res = await invokeSupabaseProxy<{ models?: OpenRouterModel[] }>({
+      action: 'models',
+      provider: targetProvider,
+    });
+    if (!res.ok) return def.fallbackModels;
+    return res.data.models && res.data.models.length > 0 ? res.data.models : def.fallbackModels;
+  }
 
   const hasBackend = await detectBackend();
   if (hasBackend) {
@@ -1573,32 +1708,71 @@ export async function streamRewriteRequest(params: {
   const activeProvider = memoryProvider;
   const def = getProviderDefinition(activeProvider);
 
-  if (hasBackend) {
+  if (hasBackend || isSupabaseConfigured()) {
+    const supabaseActive = isSupabaseConfigured();
+    const activePreferences = params.preferences ?? memoryPreferences;
+    const task = params.task ?? 'rewrite';
+    const promptConfig = supabaseActive
+      ? task === 'translate'
+        ? params.verify
+          ? buildTranslationVerificationPrompts(params.targetLang || 'en-US', params.tone || 'neutral', activePreferences)
+          : buildTranslationPrompts(
+              params.sourceLang,
+              params.targetLang || 'en-US',
+              params.tone || 'neutral',
+              params.previousContext,
+              activePreferences
+            )
+        : params.verify
+          ? buildVerificationPrompts(params.sourceLang, params.mode, params.style, activePreferences)
+          : buildRewritePrompts(params.sourceLang, params.mode, params.style, params.previousContext, activePreferences)
+      : null;
+    const supabaseUserContent = params.verify
+      ? `Originaltext:\n"""\n${(params.originalText || params.text).slice(0, 40000)}\n"""\n\n${
+          task === 'translate' ? 'Zu prüfender Übersetzungsentwurf' : 'Zu prüfender Entwurf'
+        }:\n"""\n${params.text}\n"""`
+      : params.text;
+
     for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
       await paceOpenRouterCall(params.signal);
-      const res = await fetch('./api/rewrite', {
-        method: 'POST',
-        signal: params.signal,
-        headers: {
-          'Content-Type': 'application/json',
-          ...getBackendFallbackHeaders(activeProvider),
-        },
-        body: JSON.stringify({
-          provider: activeProvider,
-          text: params.text,
-          task: params.task ?? 'rewrite',
-          sourceLang: params.sourceLang,
-          targetLang: params.targetLang,
-          tone: params.tone,
-          mode: params.mode,
-          style: params.style,
-          model: params.model,
-          verify: Boolean(params.verify),
-          originalText: params.originalText,
-          previousContext: params.previousContext,
-          preferences: params.preferences,
-        }),
-      });
+      const res = supabaseActive
+        ? await streamSupabaseProxy(
+            {
+              action: 'llm',
+              provider: activeProvider,
+              model: params.model,
+              stream: true,
+              temperature: promptConfig!.temperature,
+              system: promptConfig!.system,
+              messages: [{ role: 'user', content: supabaseUserContent }],
+              enforceZdr: memoryEnforceZdr,
+              allowThinking: false,
+            },
+            params.signal
+          )
+        : await fetch('./api/rewrite', {
+            method: 'POST',
+            signal: params.signal,
+            headers: {
+              'Content-Type': 'application/json',
+              ...getBackendFallbackHeaders(activeProvider),
+            },
+            body: JSON.stringify({
+              provider: activeProvider,
+              text: params.text,
+              task: params.task ?? 'rewrite',
+              sourceLang: params.sourceLang,
+              targetLang: params.targetLang,
+              tone: params.tone,
+              mode: params.mode,
+              style: params.style,
+              model: params.model,
+              verify: Boolean(params.verify),
+              originalText: params.originalText,
+              previousContext: params.previousContext,
+              preferences: params.preferences,
+            }),
+          });
 
       if (!res.ok) {
         const errJson = (await res.json().catch(() => null)) as { error?: string } | null;
@@ -2031,27 +2205,64 @@ export async function streamChatRequest(params: {
   const activeProvider = memoryProvider;
   const def = getProviderDefinition(activeProvider);
 
-  if (hasBackend) {
+  if (hasBackend || isSupabaseConfigured()) {
+    const supabaseActive = isSupabaseConfigured();
+    const activePreferences = params.preferences ?? memoryPreferences;
+    const supabaseSystemParts: string[] = [
+      params.systemPrompt?.trim() ||
+        (isEnglishUi()
+          ? 'You are a precise, helpful AI assistant inside üxz Write & Translate. Reply clearly in Markdown and match the user language.'
+          : 'Du bist ein präziser, hilfreicher KI-Assistent in üxz Write & Translate. Antworte klar, strukturiert in Markdown und direkt in der Sprache des Nutzers.'),
+    ];
+    if (params.applyPreferences ?? true) {
+      const block = buildGlossaryAndRulesPromptBlock(activePreferences);
+      if (block) supabaseSystemParts.push(block);
+    }
+    if (params.webSearch?.active) {
+      const today = new Date().toISOString().slice(0, 10);
+      const providerLabel = params.webSearch.provider?.trim() || 'Web Search';
+      supabaseSystemParts.push(
+        isEnglishUi()
+          ? `Live Web Search (${providerLabel}) is ACTIVE for this conversation (today's date: ${today}). Real-time search results from the internet are automatically retrieved and attached to the user's message. Answer directly using those live sources with inline citations ([1], [2]…) and NEVER claim you lack internet or web access.`
+          : `Live-Websuche (${providerLabel}) ist für diese Unterhaltung AKTIV (heutiges Datum: ${today}). Echtzeit-Suchergebnisse aus dem Internet werden automatisch direkt mit der Nutzeranfrage mitgeliefert. Nutze diese Live-Ergebnisse mit Quellenangaben ([1], [2]…) und behaupte NIEMALS, du hättest keinen Zugriff auf das Internet oder aktuelle Informationen.`
+      );
+    }
+
     for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
       await paceOpenRouterCall(params.signal);
-      const res = await fetch('./api/chat', {
-        method: 'POST',
-        signal: params.signal,
-        headers: {
-          'Content-Type': 'application/json',
-          ...getBackendFallbackHeaders(activeProvider),
-        },
-        body: JSON.stringify({
-          provider: activeProvider,
-          messages: params.messages,
-          systemPrompt: params.systemPrompt,
-          applyPreferences: params.applyPreferences ?? true,
-          temperature: params.temperature ?? 0.6,
-          model: params.model,
-          preferences: params.preferences,
-          webSearch: params.webSearch,
-        }),
-      });
+      const res = supabaseActive
+        ? await streamSupabaseProxy(
+            {
+              action: 'llm',
+              provider: activeProvider,
+              model: params.model,
+              stream: true,
+              temperature: params.temperature ?? 0.6,
+              system: supabaseSystemParts.join('\n\n'),
+              messages: params.messages,
+              enforceZdr: memoryEnforceZdr,
+              allowThinking: true,
+            },
+            params.signal
+          )
+        : await fetch('./api/chat', {
+            method: 'POST',
+            signal: params.signal,
+            headers: {
+              'Content-Type': 'application/json',
+              ...getBackendFallbackHeaders(activeProvider),
+            },
+            body: JSON.stringify({
+              provider: activeProvider,
+              messages: params.messages,
+              systemPrompt: params.systemPrompt,
+              applyPreferences: params.applyPreferences ?? true,
+              temperature: params.temperature ?? 0.6,
+              model: params.model,
+              preferences: params.preferences,
+              webSearch: params.webSearch,
+            }),
+          });
 
       if (!res.ok) {
         const errJson = (await res.json().catch(() => null)) as { error?: string } | null;
@@ -2536,6 +2747,65 @@ export async function fetchSentenceAlternatives(params: {
   const activeProvider = memoryProvider;
   const def = getProviderDefinition(activeProvider);
 
+  if (isSupabaseConfigured()) {
+    const task = params.task ?? 'rewrite';
+    const langRule =
+      task === 'translate'
+        ? `Zielsprache: ${TARGET_LANGUAGE_NAMES[params.targetLang || 'en-US'] || params.targetLang}`
+        : LANGUAGE_INSTRUCTIONS[params.sourceLang] || LANGUAGE_INSTRUCTIONS.auto;
+    const customBlock = buildGlossaryAndRulesPromptBlock(params.preferences ?? memoryPreferences);
+    const styleHint =
+      task === 'translate'
+        ? TRANSLATION_TONE_INSTRUCTIONS[params.tone || 'neutral'] || TRANSLATION_TONE_INSTRUCTIONS.neutral
+        : params.mode === 'correction'
+          ? 'Variiere nur minimal und bleibe eng am ursprünglichen Tonfall.'
+          : STYLE_INSTRUCTIONS[params.style] || STYLE_INSTRUCTIONS.ausgewogen;
+    const systemPrompt = [
+      task === 'translate'
+        ? 'Du lieferst genau 3 alternative Übersetzungsvarianten für einen markierten Satz im Zieltext.'
+        : 'Du lieferst genau 3 alternative Formulierungen für einen markierten Satz im Textkontext.',
+      langRule,
+      `Stilvorgabe: ${styleHint}`,
+      ...(customBlock ? [customBlock] : []),
+      'Antworte ausschließlich als gültiges JSON-Objekt im Format: {"alternatives": ["...", "...", "..."]}. Keine Markdown-Codeblöcke, kein Begleittext.',
+    ].join('\n');
+    const userContent = `Gesamtkontext:\n${params.fullText}\n\nZu variierender Satz:\n${params.sentence}`;
+    const res = await invokeSupabaseProxy({
+      action: 'llm',
+      provider: activeProvider,
+      model: params.model,
+      stream: false,
+      temperature: 0.7,
+      system: systemPrompt,
+      messages: [{ role: 'user', content: userContent }],
+      enforceZdr: memoryEnforceZdr,
+    });
+    if (!res.ok) return { ok: false, error: res.error };
+    const raw = extractTextFromStaticJson(def.protocol, res.data);
+    const cleaned = raw.replace(/^```json\s*/i, '').replace(/```$/i, '').trim();
+    try {
+      const parsed = JSON.parse(cleaned) as { alternatives?: unknown };
+      if (Array.isArray(parsed.alternatives)) {
+        return {
+          ok: true,
+          alternatives: parsed.alternatives
+            .filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
+            .slice(0, 3),
+        };
+      }
+    } catch {
+      // fall through
+    }
+    return {
+      ok: true,
+      alternatives: cleaned
+        .split('\n')
+        .map((l) => l.replace(/^\d+[.)]\s*/, '').replace(/^["']|["']$/g, '').trim())
+        .filter(Boolean)
+        .slice(0, 3),
+    };
+  }
+
   if (hasBackend) {
     for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
       await paceOpenRouterCall(undefined);
@@ -2768,6 +3038,70 @@ export async function analyzeChangesRequest(params: {
   const activeProvider = memoryProvider;
   const def = getProviderDefinition(activeProvider);
 
+  if (isSupabaseConfigured()) {
+    await paceOpenRouterCall(params.signal, analyzeSpacing);
+    const compactHunks = params.hunks.slice(0, 60).map((h) => ({
+      id: h.id,
+      before: h.before.trim(),
+      after: h.after.trim(),
+    }));
+    const systemPrompt = [
+      'Klassifiziere linguistische Textänderungen präzise in genau eine der folgenden Kategorien:',
+      '- "rechtschreibung": Tippfehler, Buchstabendreher, Getrennt-/Zusammenschreibung, Groß-/Kleinschreibung, orthografische Fehler.',
+      '- "grammatik": Kasus, Tempus, Genus, Numerus, Verbkonjugation, Kongruenz, Satzstellung/Syntaxfehler, fehlende/falsche Artikel oder Präpositionen.',
+      '- "zeichensetzung": Kommas, Punkte, Anführungszeichen, Bindestriche, Satzzeichen.',
+      '- "stil": Stilistische Umformulierung, Wortwahl, Tonalität, Registerwechsel, eleganterer oder umgangssprachlicher Ausdruck.',
+      '- "klarheit": Verdichtung, Streichung von Füllwörtern/Redundanz, verbesserte Verständlichkeit.',
+      isEnglishUi()
+        ? 'For each entry, provide a concise English reason (max. 5 words).'
+        : 'Gib zu jedem Eintrag außerdem eine knappe deutsche Begründung (max. 5 Wörter).',
+      'Antworte ausschließlich als gültiges JSON-Objekt ohne Markdown-Codeblock:',
+      '{"classifications":[{"id":"...","category":"rechtschreibung|grammatik|zeichensetzung|stil|klarheit","reason":"..."}]}',
+    ].join('\n');
+    const userContent = JSON.stringify({
+      sourcePreview: params.sourceText.slice(0, 1500),
+      refinedPreview: params.refinedText.slice(0, 1500),
+      changes: compactHunks,
+    });
+    const res = await invokeSupabaseProxy(
+      {
+        action: 'llm',
+        provider: activeProvider,
+        model: params.model,
+        stream: false,
+        temperature: 0,
+        system: systemPrompt,
+        messages: [{ role: 'user', content: userContent }],
+        enforceZdr: memoryEnforceZdr,
+      },
+      params.signal
+    );
+    if (!res.ok) return [];
+    const raw = extractTextFromStaticJson(def.protocol, res.data);
+    const cleaned = raw.replace(/^```json\s*/i, '').replace(/```$/i, '').trim();
+    const allowed = new Set(['rechtschreibung', 'grammatik', 'zeichensetzung', 'stil', 'klarheit']);
+    try {
+      const parsed = JSON.parse(cleaned) as {
+        classifications?: Array<{ id?: unknown; category?: unknown; reason?: unknown }>;
+      };
+      if (!Array.isArray(parsed.classifications)) return [];
+      return parsed.classifications
+        .filter(
+          (item): item is { id: string; category: ChangeCategory; reason?: string } =>
+            typeof item.id === 'string' &&
+            typeof item.category === 'string' &&
+            allowed.has(item.category.toLowerCase())
+        )
+        .map((item) => ({
+          id: item.id,
+          category: item.category.toLowerCase() as ChangeCategory,
+          reason: typeof item.reason === 'string' ? item.reason.slice(0, 80) : undefined,
+        }));
+    } catch {
+      return [];
+    }
+  }
+
   if (hasBackend) {
     await paceOpenRouterCall(params.signal, analyzeSpacing);
     const res = await fetch('./api/analyze-changes', {
@@ -2939,6 +3273,33 @@ export async function analyzeChangesRequest(params: {
 }
 
 export async function fetchHistoryEntries(): Promise<HistoryEntry[]> {
+  if (isSupabaseConfigured()) {
+    const sb = getSupabaseClient();
+    if (!sb) return [];
+    const { data: userRes } = await sb.auth.getUser();
+    if (!userRes.user) return [];
+    const { data, error } = await sb
+      .from('uxz_history')
+      .select('*')
+      .eq('user_id', userRes.user.id)
+      .order('created_at', { ascending: false })
+      .limit(100);
+    if (error || !data) return [];
+    return data.map((row) => ({
+      id: row.id,
+      sourceText: row.source_text,
+      refinedText: row.refined_text,
+      sourceLang: row.source_lang as SourceLanguageId,
+      targetLang: (row.target_lang || undefined) as TargetLanguageId | undefined,
+      task: (row.task || 'rewrite') as RewriteTask,
+      mode: row.mode as RewriteMode,
+      style: row.style as WritingStyleId,
+      model: row.model,
+      changes: Array.isArray(row.changes) ? (row.changes as ChangeItem[]) : [],
+      createdAt: row.created_at,
+    }));
+  }
+
   const hasBackend = await detectBackend();
   if (hasBackend) {
     const res = await fetch('./api/history');
@@ -2960,6 +3321,28 @@ export async function saveHistoryEntry(payload: {
   model: string;
   changes: ChangeItem[];
 }): Promise<HistoryEntry[]> {
+  if (isSupabaseConfigured()) {
+    const sb = getSupabaseClient();
+    if (!sb) return [];
+    const { data: userRes } = await sb.auth.getUser();
+    if (!userRes.user) return [];
+    const id = crypto.randomUUID();
+    await sb.from('uxz_history').insert({
+      id,
+      user_id: userRes.user.id,
+      source_text: payload.sourceText,
+      refined_text: payload.refinedText,
+      source_lang: payload.sourceLang,
+      target_lang: payload.targetLang ?? null,
+      task: payload.task ?? 'rewrite',
+      mode: payload.mode,
+      style: payload.style,
+      model: payload.model,
+      changes: payload.changes ?? [],
+    });
+    return fetchHistoryEntries();
+  }
+
   const hasBackend = await detectBackend();
   if (hasBackend) {
     const res = await fetch('./api/history', {
@@ -2994,6 +3377,15 @@ export async function saveHistoryEntry(payload: {
 }
 
 export async function deleteHistoryEntry(id: string): Promise<HistoryEntry[]> {
+  if (isSupabaseConfigured()) {
+    const sb = getSupabaseClient();
+    if (!sb) return [];
+    const { data: userRes } = await sb.auth.getUser();
+    if (!userRes.user) return [];
+    await sb.from('uxz_history').delete().eq('user_id', userRes.user.id).eq('id', id);
+    return fetchHistoryEntries();
+  }
+
   const hasBackend = await detectBackend();
   if (hasBackend) {
     const res = await fetch(`./api/history/${encodeURIComponent(id)}`, { method: 'DELETE' });
@@ -3006,6 +3398,15 @@ export async function deleteHistoryEntry(id: string): Promise<HistoryEntry[]> {
 }
 
 export async function clearHistoryEntries(): Promise<HistoryEntry[]> {
+  if (isSupabaseConfigured()) {
+    const sb = getSupabaseClient();
+    if (!sb) return [];
+    const { data: userRes } = await sb.auth.getUser();
+    if (!userRes.user) return [];
+    await sb.from('uxz_history').delete().eq('user_id', userRes.user.id);
+    return [];
+  }
+
   const hasBackend = await detectBackend();
   if (hasBackend) {
     await fetch('./api/history', { method: 'DELETE' });
@@ -3017,6 +3418,30 @@ export async function clearHistoryEntries(): Promise<HistoryEntry[]> {
 }
 
 export async function fetchWritingPreferences(): Promise<WritingPreferences> {
+  if (isSupabaseConfigured()) {
+    const sb = getSupabaseClient();
+    if (sb) {
+      const { data: userRes } = await sb.auth.getUser();
+      if (userRes.user) {
+        const { data } = await sb
+          .from('uxz_preferences')
+          .select('terms, rules, settings')
+          .eq('user_id', userRes.user.id)
+          .maybeSingle();
+        if (data) {
+          const merged: WritingPreferences = {
+            terms: Array.isArray(data.terms) ? data.terms : [],
+            rules: Array.isArray(data.rules) ? data.rules : DEFAULT_STARTER_RULES.map((r) => ({ ...r })),
+            settings: { ...DEFAULT_WORKSPACE_SETTINGS, ...((data.settings as object) || {}) },
+          };
+          memoryPreferences = merged;
+          return merged;
+        }
+      }
+    }
+    return memoryPreferences;
+  }
+
   const hasBackend = await detectBackend();
   if (hasBackend) {
     const res = await fetch('./api/preferences');
@@ -3035,6 +3460,23 @@ export async function fetchWritingPreferences(): Promise<WritingPreferences> {
 
 export async function saveWritingPreferences(prefs: WritingPreferences): Promise<WritingPreferences> {
   memoryPreferences = prefs;
+  if (isSupabaseConfigured()) {
+    const sb = getSupabaseClient();
+    if (sb) {
+      const { data: userRes } = await sb.auth.getUser();
+      if (userRes.user) {
+        await sb.from('uxz_preferences').upsert({
+          user_id: userRes.user.id,
+          terms: prefs.terms ?? [],
+          rules: prefs.rules ?? [],
+          settings: prefs.settings ?? DEFAULT_WORKSPACE_SETTINGS,
+          updated_at: new Date().toISOString(),
+        });
+      }
+    }
+    return memoryPreferences;
+  }
+
   const hasBackend = await detectBackend();
   if (hasBackend) {
     const res = await fetch('./api/preferences', {
@@ -3054,6 +3496,30 @@ export async function saveWritingPreferences(prefs: WritingPreferences): Promise
 }
 
 export async function fetchChatSessions(): Promise<ChatSession[]> {
+  if (isSupabaseConfigured()) {
+    const sb = getSupabaseClient();
+    if (!sb) return [];
+    const { data: userRes } = await sb.auth.getUser();
+    if (!userRes.user) return [];
+    const { data, error } = await sb
+      .from('uxz_chats')
+      .select('*')
+      .eq('user_id', userRes.user.id)
+      .order('updated_at', { ascending: false })
+      .limit(40);
+    if (error || !data) return [];
+    return data.map((row) => ({
+      id: row.id,
+      title: row.title,
+      systemPrompt: row.system_prompt ?? undefined,
+      applyPreferences: typeof row.apply_preferences === 'boolean' ? row.apply_preferences : true,
+      temperature: typeof row.temperature === 'number' ? row.temperature : 0.6,
+      messages: Array.isArray(row.messages) ? row.messages : [],
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+    }));
+  }
+
   const hasBackend = await detectBackend();
   if (hasBackend) {
     const res = await fetch('./api/chats');
@@ -3065,6 +3531,25 @@ export async function fetchChatSessions(): Promise<ChatSession[]> {
 }
 
 export async function saveChatSession(session: ChatSession): Promise<ChatSession[]> {
+  if (isSupabaseConfigured()) {
+    const sb = getSupabaseClient();
+    if (!sb) return [];
+    const { data: userRes } = await sb.auth.getUser();
+    if (!userRes.user) return [];
+    await sb.from('uxz_chats').upsert({
+      id: session.id,
+      user_id: userRes.user.id,
+      title: session.title,
+      system_prompt: session.systemPrompt ?? null,
+      apply_preferences: session.applyPreferences ?? true,
+      temperature: session.temperature ?? 0.6,
+      messages: session.messages,
+      created_at: session.createdAt,
+      updated_at: session.updatedAt,
+    });
+    return fetchChatSessions();
+  }
+
   const hasBackend = await detectBackend();
   if (hasBackend) {
     const res = await fetch(`./api/chats/${encodeURIComponent(session.id)}`, {
@@ -3080,6 +3565,15 @@ export async function saveChatSession(session: ChatSession): Promise<ChatSession
 }
 
 export async function deleteChatSession(id: string): Promise<ChatSession[]> {
+  if (isSupabaseConfigured()) {
+    const sb = getSupabaseClient();
+    if (!sb) return [];
+    const { data: userRes } = await sb.auth.getUser();
+    if (!userRes.user) return [];
+    await sb.from('uxz_chats').delete().eq('user_id', userRes.user.id).eq('id', id);
+    return fetchChatSessions();
+  }
+
   const hasBackend = await detectBackend();
   if (hasBackend) {
     const res = await fetch(`./api/chats/${encodeURIComponent(id)}`, { method: 'DELETE' });
@@ -3091,6 +3585,15 @@ export async function deleteChatSession(id: string): Promise<ChatSession[]> {
 }
 
 export async function clearChatSessions(): Promise<ChatSession[]> {
+  if (isSupabaseConfigured()) {
+    const sb = getSupabaseClient();
+    if (!sb) return [];
+    const { data: userRes } = await sb.auth.getUser();
+    if (!userRes.user) return [];
+    await sb.from('uxz_chats').delete().eq('user_id', userRes.user.id);
+    return [];
+  }
+
   const hasBackend = await detectBackend();
   if (hasBackend) {
     await fetch('./api/chats', { method: 'DELETE' });
@@ -3150,6 +3653,16 @@ export async function clearAllLocalData(): Promise<{
     },
   };
   memoryPreferences = defaultPrefs;
+
+  if (isSupabaseConfigured()) {
+    await Promise.allSettled([
+      clearHistoryEntries(),
+      clearChatSessions(),
+      saveWritingPreferences(defaultPrefs),
+    ]);
+    const latestStatus = await fetchOpenRouterStatus().catch(() => getStaticStatus());
+    return { status: latestStatus, preferences: defaultPrefs };
+  }
 
   const hasBackend = await detectBackend();
   if (hasBackend) {

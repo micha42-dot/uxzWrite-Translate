@@ -63,6 +63,9 @@ export function OpenRouterDrawer({
   const { uiLang } = useUiLang();
   const isEn = uiLang === 'en';
 
+  const isSupabaseMode = Boolean(status.supabaseMode);
+  const isTeamMemberOnly = isSupabaseMode && status.teamRole !== 'admin';
+
   const providerDef = getProviderDefinition(status.provider);
   const routerProviders = useMemo(() => API_PROVIDERS.filter((p) => p.category === 'router'), []);
   const directProviders = useMemo(() => API_PROVIDERS.filter((p) => p.category === 'direct'), []);
@@ -549,9 +552,9 @@ export function OpenRouterDrawer({
                 <select
                   id="search-provider-select"
                   value={searchProviderInput}
-                  disabled={savingSearch}
+                  disabled={savingSearch || isTeamMemberOnly}
                   onChange={(e) => handleSelectSearchProvider(e.target.value as SearchProviderId)}
-                  className="w-full h-10 px-3 text-sm font-medium rounded-md border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-[#080B10] text-neutral-950 dark:text-white focus:outline-none focus:border-neutral-950 dark:focus:border-white cursor-pointer"
+                  className="w-full h-10 px-3 text-sm font-medium rounded-md border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-[#080B10] text-neutral-950 dark:text-white focus:outline-none focus:border-neutral-950 dark:focus:border-white disabled:opacity-60 cursor-pointer disabled:cursor-not-allowed"
                 >
                   {SEARCH_PROVIDERS.map((sp) => (
                     <option key={sp.id} value={sp.id}>
@@ -565,7 +568,7 @@ export function OpenRouterDrawer({
                   {isEn ? searchDef.descriptionEn : searchDef.descriptionDe}
                 </p>
 
-                {status.search?.configuredProviders && status.search.configuredProviders.length > 0 && (
+                {!isTeamMemberOnly && status.search?.configuredProviders && status.search.configuredProviders.length > 0 && (
                   <div className="flex flex-wrap items-center gap-1.5 pt-1">
                     <span className="text-[11px] font-mono uppercase tracking-wider text-neutral-400 dark:text-neutral-500 mr-1">
                       {isEn ? 'Ready:' : 'Bereit:'}
@@ -593,7 +596,7 @@ export function OpenRouterDrawer({
                 )}
               </div>
 
-              {status.backendAvailable === false && !searchDef.corsFriendlyStatic && (
+              {!isSupabaseMode && status.backendAvailable === false && !searchDef.corsFriendlyStatic && (
                 <div className="p-3 rounded-md border border-amber-300/80 dark:border-amber-800/70 bg-amber-50/70 dark:bg-amber-950/30 text-xs text-amber-900 dark:text-amber-200 leading-relaxed">
                   {isEn
                     ? `${searchDef.name} blocks direct browser CORS requests in static hosting. Use Tavily, Exa, or SearXNG (with CORS), or run üxz in Node server mode.`
@@ -611,17 +614,21 @@ export function OpenRouterDrawer({
                     }`}
                   />
                   {status.search?.provider === searchProviderInput && status.search?.configured
-                    ? status.search.source === 'session'
+                    ? status.search.source === 'vault'
                       ? isEn
-                        ? 'Encrypted session'
-                        : 'Verschlüsselte Sitzung'
-                      : status.search.source === 'env'
+                        ? 'Team Server Vault (AES-256)'
+                        : 'Team Server-Vault (AES-256)'
+                      : status.search.source === 'session'
                         ? isEn
-                          ? 'Server environment active'
-                          : 'Server-Umgebung aktiv'
-                        : isEn
-                          ? 'Stored in browser'
-                          : 'Im Browser gespeichert'
+                          ? 'Encrypted session'
+                          : 'Verschlüsselte Sitzung'
+                        : status.search.source === 'env'
+                          ? isEn
+                            ? 'Server environment active'
+                            : 'Server-Umgebung aktiv'
+                          : isEn
+                            ? 'Stored in browser'
+                            : 'Im Browser gespeichert'
                     : isEn
                       ? 'Not configured'
                       : 'Nicht eingerichtet'}
@@ -632,6 +639,15 @@ export function OpenRouterDrawer({
                   </span>
                 )}
               </div>
+
+              {isTeamMemberOnly ? (
+                <div className="p-3.5 rounded-lg border border-neutral-200 dark:border-neutral-800 bg-neutral-50 dark:bg-[#080B10] text-xs text-neutral-600 dark:text-neutral-300 leading-relaxed">
+                  {isEn
+                    ? 'Search API keys are managed centrally by your workspace administrator inside the encrypted server vault and never exposed to browsers.'
+                    : 'Such-API-Schlüssel werden zentral vom Team-Admin verschlüsselt im Server-Vault hinterlegt und niemals an den Browser übertragen.'}
+                </div>
+              ) : (
+                <>
 
               {searchProviderInput === 'searxng' && (
                 <div className="space-y-2">
@@ -740,6 +756,8 @@ export function OpenRouterDrawer({
                   </div>
                 )}
               </div>
+                </>
+              )}
 
               {searchError && (
                 <div className="p-3 rounded-lg border border-rose-200 dark:border-rose-900/70 bg-rose-50 dark:bg-rose-950/40 text-xs text-rose-800 dark:text-rose-200">
@@ -792,9 +810,9 @@ export function OpenRouterDrawer({
                 <select
                   id="provider-select"
                   value={status.provider}
-                  disabled={switchingProvider}
+                  disabled={switchingProvider || isTeamMemberOnly}
                   onChange={(e) => handleSelectProvider(e.target.value as ApiProviderId)}
-                  className="w-full h-10 px-3 text-sm font-medium rounded-md border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-[#080B10] text-neutral-950 dark:text-white focus:outline-none focus:border-neutral-950 dark:focus:border-white cursor-pointer"
+                  className="w-full h-10 px-3 text-sm font-medium rounded-md border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-[#080B10] text-neutral-950 dark:text-white focus:outline-none focus:border-neutral-950 dark:focus:border-white disabled:opacity-60 cursor-pointer disabled:cursor-not-allowed"
                 >
                   <optgroup
                     label={
@@ -862,7 +880,7 @@ export function OpenRouterDrawer({
             </div>
 
             {/* Base URL input & presets for Requesty (US/EU) and Custom/Local */}
-            {(status.provider === 'custom' || status.provider === 'requesty') && (
+            {!isTeamMemberOnly && (status.provider === 'custom' || status.provider === 'requesty') && (
               <div className="space-y-2 pt-1">
                 <label
                   htmlFor="provider-base-url"
@@ -926,25 +944,29 @@ export function OpenRouterDrawer({
                       : 'text-neutral-400 dark:text-neutral-500'
                   }`}
                 />
-                {status.source === 'session'
+                {status.source === 'vault'
                   ? isEn
-                    ? 'Encrypted session'
-                    : 'Verschlüsselte Sitzung'
-                  : status.source === 'env'
+                    ? 'Team Server Vault (AES-256)'
+                    : 'Team Server-Vault (AES-256)'
+                  : status.source === 'session'
                     ? isEn
-                      ? 'Server environment active'
-                      : 'Server-Umgebung aktiv'
-                    : status.configured && status.provider === 'custom'
+                      ? 'Encrypted session'
+                      : 'Verschlüsselte Sitzung'
+                    : status.source === 'env'
                       ? isEn
-                        ? 'Local / custom endpoint active'
-                        : 'Lokaler / Custom-Endpunkt aktiv'
-                      : status.source === 'memory'
+                        ? 'Server environment active'
+                        : 'Server-Umgebung aktiv'
+                      : status.configured && status.provider === 'custom'
                         ? isEn
-                          ? 'Direct mode (stored in browser)'
-                          : 'Direktmodus (im Browser gespeichert)'
-                        : isEn
-                          ? 'Not connected'
-                          : 'Nicht verbunden'}
+                          ? 'Local / custom endpoint active'
+                          : 'Lokaler / Custom-Endpunkt aktiv'
+                        : status.source === 'memory'
+                          ? isEn
+                            ? 'Direct mode (stored in browser)'
+                            : 'Direktmodus (im Browser gespeichert)'
+                          : isEn
+                            ? 'Not connected'
+                            : 'Nicht verbunden'}
               </span>
               {status.keyPreview && (
                 <span className="font-mono tabular-nums text-slate-600 dark:text-slate-300">
@@ -973,6 +995,13 @@ export function OpenRouterDrawer({
               </div>
             )}
 
+            {isTeamMemberOnly ? (
+              <div className="p-3.5 rounded-lg border border-neutral-200 dark:border-neutral-800 bg-neutral-50 dark:bg-[#080B10] text-xs text-neutral-600 dark:text-neutral-300 leading-relaxed">
+                {isEn
+                  ? 'API keys are provided centrally by your team admin inside the encrypted Server Vault. You can still select an available language model below for your session.'
+                  : 'API-Schlüssel werden zentral vom Team-Admin verschlüsselt im Server-Vault hinterlegt. Du kannst unten für deine Sitzung ein Modell auswählen.'}
+              </div>
+            ) : (
             <div className="space-y-2">
               <label
                 htmlFor="provider-api-key"
@@ -1038,7 +1067,7 @@ export function OpenRouterDrawer({
                 </button>
               </div>
 
-              {(status.source === 'session' || status.source === 'memory') && status.keyPreview && (
+              {(status.source === 'session' || status.source === 'memory' || status.source === 'vault') && status.keyPreview && (
                 <div className="pt-1">
                   <button
                     type="button"
@@ -1054,6 +1083,7 @@ export function OpenRouterDrawer({
                 </div>
               )}
             </div>
+            )}
 
             {error && (
               <div className="p-3 rounded-lg border border-rose-200 dark:border-rose-900/70 bg-rose-50 dark:bg-rose-950/40 text-xs text-rose-800 dark:text-rose-200">
@@ -1497,16 +1527,26 @@ export function OpenRouterDrawer({
             </div>
           </section>
 
-          {/* Reset local storage */}
+          {/* Reset workspace data */}
           <section className="pt-6 border-t border-neutral-200 dark:border-neutral-800 space-y-2.5">
             <div className="space-y-0.5">
               <h3 className="text-sm font-medium text-neutral-900 dark:text-neutral-100">
-                {isEn ? 'Reset local storage' : 'Lokalen Speicher zurücksetzen'}
+                {isSupabaseMode
+                  ? isEn
+                    ? 'Reset personal account data'
+                    : 'Persönliche Konto-Daten zurücksetzen'
+                  : isEn
+                    ? 'Reset local storage'
+                    : 'Lokalen Speicher zurücksetzen'}
               </h3>
               <p className="text-xs text-neutral-500 dark:text-neutral-400 leading-relaxed">
-                {isEn
-                  ? 'Completely removes all API keys, provider settings, model selections, glossary, rules, options, history, and UI preferences from this browser.'
-                  : 'Entfernt alle API-Keys, Provider-Einstellungen, Modellwahl, Wörterbuch, Regeln, Optionen, Verlauf sowie Design-Präferenz vollständig aus diesem Browser.'}
+                {isSupabaseMode
+                  ? isEn
+                    ? 'Deletes your personal glossary, rules, saved history, and chat sessions from Supabase. Shared Team Vault API keys stay untouched.'
+                    : 'Löscht dein persönliches Wörterbuch, deine Regeln, gespeicherte Verläufe und Chats aus Supabase. Team-Vault-API-Keys bleiben unberührt.'
+                  : isEn
+                    ? 'Completely removes all API keys, provider settings, model selections, glossary, rules, options, history, and UI preferences from this browser.'
+                    : 'Entfernt alle API-Keys, Provider-Einstellungen, Modellwahl, Wörterbuch, Regeln, Optionen, Verlauf sowie Design-Präferenz vollständig aus diesem Browser.'}
               </p>
             </div>
             {confirmClearAll ? (

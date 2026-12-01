@@ -1,4 +1,6 @@
 import { Suspense, lazy, useCallback, useEffect, useState } from 'react';
+import type { Session } from '@supabase/supabase-js';
+import { AuthScreen } from './components/AuthScreen';
 import { OpenRouterDrawer } from './components/OpenRouterDrawer';
 import type { DrawerTab } from './components/OpenRouterDrawer';
 import { TopBar } from './components/TopBar';
@@ -21,6 +23,9 @@ const SettingsModal = lazy(() =>
 const PaidModelsPasswordModal = lazy(() =>
   import('./components/PaidModelsPasswordModal').then((m) => ({ default: m.PaidModelsPasswordModal }))
 );
+const TeamAdminModal = lazy(() =>
+  import('./components/TeamAdminModal').then((m) => ({ default: m.TeamAdminModal }))
+);
 import {
   clearAllLocalData,
   clearHistoryEntries,
@@ -36,6 +41,12 @@ import {
   unlockPaidModels,
 } from './lib/apiClient';
 import { UiLanguageContext } from './lib/i18n';
+import {
+  clearSupabaseLocalAuth,
+  fetchTeamProfile,
+  getSupabaseClient,
+  isSupabaseConfigured,
+} from './lib/supabaseClient';
 import { DEFAULT_STARTER_RULES } from './types';
 import type {
   ApiProviderId,
@@ -46,6 +57,7 @@ import type {
   RewriteMode,
   SourceLanguageId,
   TargetLanguageId,
+  TeamProfile,
   TranslationTone,
   UiLanguage,
   WritingPreferences,
@@ -53,6 +65,12 @@ import type {
 } from './types';
 
 export default function App() {
+  const supabaseMode = isSupabaseConfigured();
+  const [authLoading, setAuthLoading] = useState(supabaseMode);
+  const [authSession, setAuthSession] = useState<Session | null>(null);
+  const [teamProfile, setTeamProfile] = useState<TeamProfile | null>(null);
+  const [teamAdminOpen, setTeamAdminOpen] = useState(false);
+
   const [activeTab, setActiveTab] = useState<ActiveTab>(() => {
     if (typeof window !== 'undefined' && window.location.hash === '#datenschutz') {
       return 'privacy';
@@ -223,9 +241,68 @@ export default function App() {
     [status.provider]
   );
 
+  const refreshTeamProfile = useCallback(async () => {
+    if (!supabaseMode) return;
+    const sb = getSupabaseClient();
+    if (!sb) return;
+    const { data } = await sb.auth.getSession();
+    setAuthSession(data.session ?? null);
+    if (!data.session) {
+      setTeamProfile(null);
+      setAuthLoading(false);
+      return;
+    }
+    const profile = await fetchTeamProfile();
+    setTeamProfile(profile);
+    setAuthLoading(false);
+  }, [supabaseMode]);
+
   useEffect(() => {
+    if (!supabaseMode) return;
+    const sb = getSupabaseClient();
+    if (!sb) {
+      setAuthLoading(false);
+      return;
+    }
+    void refreshTeamProfile();
+    const { data: sub } = sb.auth.onAuthStateChange((_event, session) => {
+      setAuthSession(session ?? null);
+      if (!session) {
+        setTeamProfile(null);
+        setAuthLoading(false);
+      } else {
+        void fetchTeamProfile().then((p) => {
+          setTeamProfile(p);
+          setAuthLoading(false);
+        });
+      }
+    });
+    return () => {
+      sub.subscription.unsubscribe();
+    };
+  }, [supabaseMode, refreshTeamProfile]);
+
+  const isAuthReady = !supabaseMode || Boolean(authSession && teamProfile?.approved);
+
+  useEffect(() => {
+    if (!isAuthReady) return;
     fetchStatusAndHistory();
-  }, [fetchStatusAndHistory]);
+  }, [isAuthReady, fetchStatusAndHistory]);
+
+  async function handleSignOut() {
+    await clearSupabaseLocalAuth();
+    setAuthSession(null);
+    setTeamProfile(null);
+    setTeamAdminOpen(false);
+    setSettingsOpen(false);
+    setHistory([]);
+    setSourceText('');
+    setRefinedText('');
+    setChanges([]);
+    setTranslateSourceText('');
+    setTranslateTargetText('');
+    setTranslateChanges([]);
+  }
 
   useEffect(() => {
     if (settingsOpen) {
@@ -369,6 +446,31 @@ export default function App() {
 
   const isChatTab = activeTab === 'chat';
 
+  if (supabaseMode && authLoading) {
+    return (
+      <UiLanguageContext.Provider value={{ uiLang, setUiLang }}>
+        <div className="min-h-screen flex items-center justify-center bg-[#F8F9FA] dark:bg-[#090C12] bg-grid-pattern text-neutral-500 dark:text-neutral-400 text-xs font-mono">
+          {uiLang === 'en' ? 'Verifying session…' : 'Sitzung wird geprüft…'}
+        </div>
+      </UiLanguageContext.Provider>
+    );
+  }
+
+  if (supabaseMode && (!authSession || !teamProfile?.approved)) {
+    return (
+      <UiLanguageContext.Provider value={{ uiLang, setUiLang }}>
+        <AuthScreen
+          darkMode={darkMode}
+          onToggleDarkMode={() => setDarkMode((v) => !v)}
+          signedInEmail={authSession?.user?.email ?? null}
+          profile={teamProfile}
+          onRefreshProfile={refreshTeamProfile}
+          onSignOut={handleSignOut}
+        />
+      </UiLanguageContext.Provider>
+    );
+  }
+
   return (
     <UiLanguageContext.Provider value={{ uiLang, setUiLang }}>
     <div
@@ -386,6 +488,9 @@ export default function App() {
         onToggleDarkMode={() => setDarkMode((v) => !v)}
         onOpenSettings={() => openDrawer('llm')}
         onOpenWorkspaceSettings={() => setWorkspaceSettingsOpen(true)}
+        teamProfile={teamProfile}
+        onOpenTeamAdmin={() => setTeamAdminOpen(true)}
+        onSignOut={supabaseMode ? handleSignOut : undefined}
       />
 
       <main className={isChatTab ? 'flex-1 min-h-0 flex flex-col' : 'flex-1'}>
@@ -514,9 +619,13 @@ export default function App() {
         <footer className="border-t border-neutral-200/80 dark:border-neutral-800/80 bg-white/80 dark:bg-[#0A0D14]/80 backdrop-blur-sm">
           <div className="max-w-[1440px] mx-auto px-4 sm:px-6 py-2.5 flex flex-wrap items-center justify-between gap-3 text-[11.5px] leading-snug text-neutral-500 dark:text-neutral-400">
             <span>
-              {uiLang === 'en'
-                ? 'No self-hosted tracking — all settings & keys stay local in your browser.'
-                : 'Kein eigenes Tracking – alle Einstellungen & Keys bleiben lokal im Browser.'}
+              {supabaseMode
+                ? uiLang === 'en'
+                  ? 'Private team mode — keys stay in your server vault, chats & rules isolated per account.'
+                  : 'Privater Team-Modus – Keys bleiben im Server-Vault, Chats & Regeln pro Konto isoliert.'
+                : uiLang === 'en'
+                  ? 'No self-hosted tracking — all settings & keys stay local in your browser.'
+                  : 'Kein eigenes Tracking – alle Einstellungen & Keys bleiben lokal im Browser.'}
             </span>
             <div className="flex items-center gap-4 shrink-0">
               <button
@@ -577,6 +686,16 @@ export default function App() {
               setPendingUnlockModel(null);
             }}
             onUnlock={handleUnlockPaid}
+          />
+        )}
+
+        {teamAdminOpen && teamProfile?.role === 'admin' && (
+          <TeamAdminModal
+            open={teamAdminOpen}
+            currentUserId={teamProfile.id}
+            onClose={() => setTeamAdminOpen(false)}
+            onVaultChanged={fetchStatusAndHistory}
+            onOpenApiDrawer={() => openDrawer('llm')}
           />
         )}
       </Suspense>

@@ -1,10 +1,10 @@
-import { KeyRound, Moon, Settings, Sun } from 'lucide-react';
+import { KeyRound, LogOut, Moon, Settings, Sun, Users } from 'lucide-react';
 import { motion } from 'motion/react';
 import logoDark from '../assets/logo-dark.png';
 import logoLight from '../assets/logo-light.png';
 import { useUiLang } from '../lib/i18n';
 import { getProviderDefinition } from '../lib/providers';
-import type { OpenRouterStatus } from '../types';
+import type { OpenRouterStatus, TeamProfile } from '../types';
 
 export type ActiveTab = 'editor' | 'translate' | 'chat' | 'rules' | 'history' | 'models' | 'privacy';
 
@@ -18,6 +18,9 @@ interface TopBarProps {
   onToggleDarkMode: () => void;
   onOpenSettings: () => void;
   onOpenWorkspaceSettings: () => void;
+  teamProfile?: TeamProfile | null;
+  onOpenTeamAdmin?: () => void;
+  onSignOut?: () => void;
 }
 
 export function TopBar({
@@ -30,6 +33,9 @@ export function TopBar({
   onToggleDarkMode,
   onOpenSettings,
   onOpenWorkspaceSettings,
+  teamProfile,
+  onOpenTeamAdmin,
+  onSignOut,
 }: TopBarProps) {
   const { uiLang } = useUiLang();
   const isEn = uiLang === 'en';
@@ -41,7 +47,9 @@ export function TopBar({
         ? 'FREE ROUTER'
         : shortModel || 'OPENROUTER'
       : `${providerDef.shortName} · ${shortModel}`
-    : 'BYOK API';
+    : status.supabaseMode
+      ? 'TEAM VAULT'
+      : 'BYOK API';
 
   const navItems: Array<{ id: ActiveTab; label: string; count?: number }> = [
     { id: 'editor', label: 'Editor' },
@@ -137,6 +145,18 @@ export function TopBar({
             <Settings className="w-4 h-4" />
           </button>
 
+          {teamProfile?.role === 'admin' && onOpenTeamAdmin && (
+            <button
+              type="button"
+              onClick={onOpenTeamAdmin}
+              aria-label={isEn ? 'Team & Vault administration' : 'Team & Vault verwalten'}
+              title={isEn ? 'Team & Vault administration' : 'Team & Vault verwalten'}
+              className="p-2 rounded-md border border-neutral-300 dark:border-neutral-800 bg-white dark:bg-neutral-900 text-neutral-700 dark:text-neutral-300 hover:text-neutral-950 dark:hover:text-white hover:border-neutral-900 dark:hover:border-neutral-100 transition-colors cursor-pointer"
+            >
+              <Users className="w-4 h-4" />
+            </button>
+          )}
+
           <button
             type="button"
             onClick={onOpenSettings}
@@ -151,6 +171,18 @@ export function TopBar({
               {apiButtonLabel}
             </span>
           </button>
+
+          {teamProfile && onSignOut && (
+            <button
+              type="button"
+              onClick={onSignOut}
+              aria-label={isEn ? 'Sign out' : 'Abmelden'}
+              title={isEn ? `Sign out (${teamProfile.email})` : `Abmelden (${teamProfile.email})`}
+              className="p-2 rounded-md border border-neutral-300 dark:border-neutral-800 bg-white dark:bg-neutral-900 text-neutral-700 dark:text-neutral-300 hover:text-rose-700 dark:hover:text-rose-400 hover:border-rose-400 dark:hover:border-rose-700 transition-colors cursor-pointer"
+            >
+              <LogOut className="w-4 h-4" />
+            </button>
+          )}
         </div>
       </div>
 

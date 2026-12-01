@@ -61,7 +61,38 @@ export interface SearchStatusInfo {
   configuredProviders: SearchProviderId[];
   keyPreview: string | null;
   searxngUrl: string;
-  source: 'session' | 'env' | 'memory' | 'none';
+  source: 'session' | 'env' | 'memory' | 'vault' | 'none';
+}
+
+export type TeamRole = 'admin' | 'member';
+
+export interface TeamProfile {
+  id: string;
+  email: string;
+  displayName: string;
+  role: TeamRole;
+  approved: boolean;
+  createdAt: string;
+}
+
+export interface TeamSettings {
+  allowSelfSignup: boolean;
+  activeLlmProvider: ApiProviderId;
+  activeLlmModel: string;
+  dualReviewEnabled: boolean;
+  secondaryLlmModel: string;
+  enforceZdr: boolean;
+  activeSearchProvider: SearchProviderId;
+}
+
+export interface AdminSecretSummary {
+  id: string;
+  kind: 'llm' | 'search';
+  provider: string;
+  keyPreview: string;
+  customBaseUrl: string;
+  defaultModel: string;
+  updatedAt: string;
 }
 
 export interface OpenRouterStatus {
@@ -69,13 +100,15 @@ export interface OpenRouterStatus {
   provider: ApiProviderId;
   customBaseUrl?: string;
   configuredProviders?: ApiProviderId[];
-  source: 'session' | 'env' | 'memory' | 'none';
+  source: 'session' | 'env' | 'memory' | 'vault' | 'none';
   keyPreview: string | null;
   model: string;
   dualReviewEnabled: boolean;
   secondaryModel: string;
   enforceZdr?: boolean;
   backendAvailable?: boolean;
+  supabaseMode?: boolean;
+  teamRole?: TeamRole;
   paidModelsUnlocked: boolean;
   paidModelsPasswordConfigured: boolean;
   keyInfo?: {
