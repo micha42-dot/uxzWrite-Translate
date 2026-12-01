@@ -5,6 +5,7 @@ import {
   ExternalLink,
   Eye,
   EyeOff,
+  Globe,
   KeyRound,
   Loader2,
   Lock,
@@ -16,16 +17,25 @@ import {
   X,
 } from 'lucide-react';
 import { AnimatePresence, motion } from 'motion/react';
-import { clearAllLocalData, removeOpenRouterKey, saveOpenRouterConfig } from '../lib/apiClient';
+import {
+  clearAllLocalData,
+  removeOpenRouterKey,
+  removeSearchKey,
+  saveOpenRouterConfig,
+  saveSearchConfig,
+} from '../lib/apiClient';
 import { useUiLang } from '../lib/i18n';
 import { API_PROVIDERS, getProviderDefinition, resolveProviderBaseUrl } from '../lib/providers';
+import { getSearchProviderDefinition, SEARCH_PROVIDERS } from '../lib/searchProviders';
 import { isFreeOpenRouterModel } from '../types';
-import type { ApiProviderId, OpenRouterModel, OpenRouterStatus } from '../types';
+import type { ApiProviderId, OpenRouterModel, OpenRouterStatus, SearchProviderId } from '../types';
 
 type DrawerPriceFilter = 'all' | 'free' | 'paid';
+export type DrawerTab = 'llm' | 'search';
 
 interface OpenRouterDrawerProps {
   open: boolean;
+  initialTab?: DrawerTab;
   onClose: () => void;
   status: OpenRouterStatus;
   models: OpenRouterModel[];
@@ -39,6 +49,7 @@ interface OpenRouterDrawerProps {
 
 export function OpenRouterDrawer({
   open,
+  initialTab = 'llm',
   onClose,
   status,
   models,
@@ -84,11 +95,40 @@ export function OpenRouterDrawer({
   const [confirmClearAll, setConfirmClearAll] = useState(false);
   const [clearingAll, setClearingAll] = useState(false);
 
+  const [activeDrawerTab, setActiveDrawerTab] = useState<DrawerTab>(initialTab);
+  const [searchProviderInput, setSearchProviderInput] = useState<SearchProviderId>(
+    status.search?.provider || 'tavily'
+  );
+  const [searchKeyInput, setSearchKeyInput] = useState('');
+  const [showSearchKey, setShowSearchKey] = useState(false);
+  const [searxngUrlInput, setSearxngUrlInput] = useState(
+    status.search?.searxngUrl || 'http://localhost:8080'
+  );
+  const [savingSearch, setSavingSearch] = useState(false);
+  const [removingSearch, setRemovingSearch] = useState(false);
+  const [searchError, setSearchError] = useState<string | null>(null);
+  const [searchNotice, setSearchNotice] = useState<string | null>(null);
+
   const [saving, setSaving] = useState(false);
   const [removing, setRemoving] = useState(false);
   const [lockingPaid, setLockingPaid] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [savedNotice, setSavedNotice] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (open) {
+      setActiveDrawerTab(initialTab);
+    }
+  }, [open, initialTab]);
+
+  useEffect(() => {
+    if (status.search?.provider) {
+      setSearchProviderInput(status.search.provider);
+    }
+    if (status.search?.searxngUrl) {
+      setSearxngUrlInput(status.search.searxngUrl);
+    }
+  }, [status.search?.provider, status.search?.searxngUrl]);
 
   useEffect(() => {
     setSelectedModel(status.model);
@@ -341,6 +381,70 @@ export function OpenRouterDrawer({
     return `$${m.promptPricePer1M.toFixed(2)} / $${m.completionPricePer1M.toFixed(2)}`;
   };
 
+  const searchDef = getSearchProviderDefinition(searchProviderInput);
+
+  async function handleSelectSearchProvider(nextSearchProvider: SearchProviderId) {
+    setSearchProviderInput(nextSearchProvider);
+    setSearchError(null);
+    setSearchNotice(null);
+    setSearchKeyInput('');
+    setSavingSearch(true);
+    try {
+      const result = await saveSearchConfig({ searchProvider: nextSearchProvider });
+      if (!result.ok) {
+        setSearchError(result.error);
+        return;
+      }
+      onStatusUpdated(result.status);
+    } finally {
+      setSavingSearch(false);
+    }
+  }
+
+  async function handleSaveSearch() {
+    setSavingSearch(true);
+    setSearchError(null);
+    setSearchNotice(null);
+    try {
+      const result = await saveSearchConfig({
+        searchProvider: searchProviderInput,
+        searchApiKey: searchKeyInput.trim() || undefined,
+        searxngUrl: searchProviderInput === 'searxng' ? searxngUrlInput.trim() : undefined,
+      });
+      if (!result.ok) {
+        setSearchError(result.error);
+        return;
+      }
+      onStatusUpdated(result.status);
+      setSearchKeyInput('');
+      setSearchNotice(isEn ? 'Search API verified & saved' : 'Such-API geprüft & gespeichert');
+      setTimeout(() => setSearchNotice(null), 2600);
+    } finally {
+      setSavingSearch(false);
+    }
+  }
+
+  async function handleRemoveSearchKey() {
+    setRemovingSearch(true);
+    setSearchError(null);
+    setSearchNotice(null);
+    try {
+      const result = await removeSearchKey(searchProviderInput);
+      if (!result.ok) {
+        setSearchError(result.error);
+        return;
+      }
+      onStatusUpdated(result.status);
+      if (searchProviderInput === 'searxng') {
+        setSearxngUrlInput('http://localhost:8080');
+      }
+      setSearchNotice(isEn ? 'Search key removed' : 'Such-Schlüssel entfernt');
+      setTimeout(() => setSearchNotice(null), 2600);
+    } finally {
+      setRemovingSearch(false);
+    }
+  }
+
   return (
     <div
       className="fixed inset-0 z-50 flex justify-end"
@@ -363,24 +467,306 @@ export function OpenRouterDrawer({
         transition={{ duration: 0.18, ease: [0.16, 1, 0.3, 1] }}
         className="relative z-10 w-full max-w-lg h-full bg-white dark:bg-[#0B0F17] border-l border-neutral-300 dark:border-neutral-800 flex flex-col shadow-2xl"
       >
-        <div className="px-6 py-4 border-b border-neutral-200 dark:border-neutral-800 flex items-center justify-between gap-4">
-          <div className="flex items-center gap-2.5">
-            <KeyRound className="w-4 h-4 text-neutral-900 dark:text-neutral-100" />
-            <h2 className="font-display text-base font-semibold tracking-tight text-neutral-950 dark:text-white">
-              {isEn ? 'API & Model Configuration' : 'API & Modell-Konfiguration'}
-            </h2>
+        <div className="px-6 py-4 border-b border-neutral-200 dark:border-neutral-800 space-y-3">
+          <div className="flex items-center justify-between gap-4">
+            <div className="flex items-center gap-2.5">
+              <KeyRound className="w-4 h-4 text-neutral-900 dark:text-neutral-100" />
+              <h2 className="font-display text-base font-semibold tracking-tight text-neutral-950 dark:text-white">
+                {isEn ? 'API & Model Configuration' : 'API & Modell-Konfiguration'}
+              </h2>
+            </div>
+            <button
+              type="button"
+              onClick={onClose}
+              aria-label={isEn ? 'Close' : 'Schließen'}
+              className="p-2 rounded-md text-neutral-500 hover:text-neutral-950 hover:bg-neutral-100 dark:text-neutral-400 dark:hover:text-white dark:hover:bg-neutral-900 cursor-pointer"
+            >
+              <X className="w-4 h-4" />
+            </button>
           </div>
-          <button
-            type="button"
-            onClick={onClose}
-            aria-label={isEn ? 'Close' : 'Schließen'}
-            className="p-2 rounded-md text-neutral-500 hover:text-neutral-950 hover:bg-neutral-100 dark:text-neutral-400 dark:hover:text-white dark:hover:bg-neutral-900 cursor-pointer"
+
+          <div
+            className="grid grid-cols-2 p-1 rounded-md bg-neutral-100 dark:bg-[#080B10] border border-neutral-200 dark:border-neutral-800"
+            role="tablist"
+            aria-label={isEn ? 'API configuration sections' : 'API-Bereiche'}
           >
-            <X className="w-4 h-4" />
-          </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeDrawerTab === 'llm'}
+              onClick={() => setActiveDrawerTab('llm')}
+              className={`inline-flex items-center justify-center gap-1.5 py-1.5 text-xs font-medium rounded-sm transition-colors cursor-pointer ${
+                activeDrawerTab === 'llm'
+                  ? 'bg-neutral-950 dark:bg-white text-white dark:text-neutral-950 font-semibold shadow-2xs'
+                  : 'text-neutral-600 dark:text-neutral-400 hover:text-neutral-950 dark:hover:text-neutral-100'
+              }`}
+            >
+              <KeyRound className="w-3.5 h-3.5" />
+              <span>{isEn ? 'AI Models' : 'KI-Modelle'}</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeDrawerTab === 'search'}
+              onClick={() => setActiveDrawerTab('search')}
+              className={`inline-flex items-center justify-center gap-1.5 py-1.5 text-xs font-medium rounded-sm transition-colors cursor-pointer ${
+                activeDrawerTab === 'search'
+                  ? 'bg-neutral-950 dark:bg-white text-white dark:text-neutral-950 font-semibold shadow-2xs'
+                  : 'text-neutral-600 dark:text-neutral-400 hover:text-neutral-950 dark:hover:text-neutral-100'
+              }`}
+            >
+              <Globe className="w-3.5 h-3.5" />
+              <span>{isEn ? 'Web Search APIs' : 'Websuche-APIs'}</span>
+              {status.search?.configured && (
+                <span className="w-1.5 h-1.5 rounded-full bg-emerald-500" aria-hidden="true" />
+              )}
+            </button>
+          </div>
         </div>
 
         <div className="flex-1 overflow-y-auto px-6 py-6 space-y-6">
+          {activeDrawerTab === 'search' ? (
+            <section className="space-y-5">
+              <div className="space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <label
+                    htmlFor="search-provider-select"
+                    className="text-sm font-medium text-slate-800 dark:text-slate-200"
+                  >
+                    {isEn ? 'Web Search Provider (for Chat)' : 'Such-API für Chat-Recherche'}
+                  </label>
+                  <a
+                    href={searchDef.docsUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1 text-xs font-medium text-neutral-600 dark:text-neutral-300 hover:text-neutral-950 dark:hover:text-white underline underline-offset-4"
+                  >
+                    <span>{searchDef.id === 'searxng' ? (isEn ? 'Docs' : 'Doku') : (isEn ? 'Get API key' : 'Key erstellen')}</span>
+                    <ExternalLink className="w-3 h-3" />
+                  </a>
+                </div>
+
+                <select
+                  id="search-provider-select"
+                  value={searchProviderInput}
+                  disabled={savingSearch}
+                  onChange={(e) => handleSelectSearchProvider(e.target.value as SearchProviderId)}
+                  className="w-full h-10 px-3 text-sm font-medium rounded-md border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-[#080B10] text-neutral-950 dark:text-white focus:outline-none focus:border-neutral-950 dark:focus:border-white cursor-pointer"
+                >
+                  {SEARCH_PROVIDERS.map((sp) => (
+                    <option key={sp.id} value={sp.id}>
+                      {sp.name}
+                      {status.search?.configuredProviders?.includes(sp.id) ? ' ✓' : ''}
+                    </option>
+                  ))}
+                </select>
+
+                <p className="text-xs text-neutral-500 dark:text-neutral-400 leading-relaxed">
+                  {isEn ? searchDef.descriptionEn : searchDef.descriptionDe}
+                </p>
+
+                {status.search?.configuredProviders && status.search.configuredProviders.length > 0 && (
+                  <div className="flex flex-wrap items-center gap-1.5 pt-1">
+                    <span className="text-[11px] font-mono uppercase tracking-wider text-neutral-400 dark:text-neutral-500 mr-1">
+                      {isEn ? 'Ready:' : 'Bereit:'}
+                    </span>
+                    {status.search.configuredProviders.map((spid) => {
+                      const sp = getSearchProviderDefinition(spid);
+                      const active = spid === searchProviderInput;
+                      return (
+                        <button
+                          key={spid}
+                          type="button"
+                          disabled={savingSearch}
+                          onClick={() => handleSelectSearchProvider(spid)}
+                          className={`px-2 py-0.5 text-[11px] font-mono rounded-sm border transition-colors cursor-pointer ${
+                            active
+                              ? 'border-neutral-950 dark:border-white bg-neutral-950 dark:bg-white text-white dark:text-neutral-950 font-semibold'
+                              : 'border-neutral-300 dark:border-neutral-700 text-neutral-700 dark:text-neutral-300 hover:border-neutral-900 dark:hover:border-neutral-200'
+                          }`}
+                        >
+                          {sp.shortName}
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+
+              {status.backendAvailable === false && !searchDef.corsFriendlyStatic && (
+                <div className="p-3 rounded-md border border-amber-300/80 dark:border-amber-800/70 bg-amber-50/70 dark:bg-amber-950/30 text-xs text-amber-900 dark:text-amber-200 leading-relaxed">
+                  {isEn
+                    ? `${searchDef.name} blocks direct browser CORS requests in static hosting. Use Tavily, Exa, or SearXNG (with CORS), or run üxz in Node server mode.`
+                    : `${searchDef.name} blockiert direkte Browser-Anfragen (CORS) auf statischem Hosting. Nutze im Browser-Modus Tavily, Exa oder SearXNG — oder starte den Node-Server.`}
+                </div>
+              )}
+
+              <div className="flex items-center justify-between text-xs text-neutral-500 dark:text-neutral-400">
+                <span className="flex items-center gap-1.5 font-medium text-neutral-700 dark:text-neutral-300">
+                  <ShieldCheck
+                    className={`w-4 h-4 ${
+                      status.search?.configured && status.search.provider === searchProviderInput
+                        ? 'text-emerald-600 dark:text-emerald-400'
+                        : 'text-neutral-400 dark:text-neutral-500'
+                    }`}
+                  />
+                  {status.search?.provider === searchProviderInput && status.search?.configured
+                    ? status.search.source === 'session'
+                      ? isEn
+                        ? 'Encrypted session'
+                        : 'Verschlüsselte Sitzung'
+                      : status.search.source === 'env'
+                        ? isEn
+                          ? 'Server environment active'
+                          : 'Server-Umgebung aktiv'
+                        : isEn
+                          ? 'Stored in browser'
+                          : 'Im Browser gespeichert'
+                    : isEn
+                      ? 'Not configured'
+                      : 'Nicht eingerichtet'}
+                </span>
+                {status.search?.provider === searchProviderInput && status.search?.keyPreview && (
+                  <span className="font-mono tabular-nums text-slate-600 dark:text-slate-300">
+                    {status.search.keyPreview}
+                  </span>
+                )}
+              </div>
+
+              {searchProviderInput === 'searxng' && (
+                <div className="space-y-2">
+                  <label
+                    htmlFor="searxng-base-url"
+                    className="flex items-center gap-1.5 text-xs font-medium text-slate-700 dark:text-slate-300"
+                  >
+                    <Server className="w-3.5 h-3.5" />
+                    <span>{isEn ? 'SearXNG Instance Base URL' : 'SearXNG Basis-URL'}</span>
+                  </label>
+                  <input
+                    id="searxng-base-url"
+                    type="url"
+                    value={searxngUrlInput}
+                    onChange={(e) => setSearxngUrlInput(e.target.value)}
+                    placeholder="https://searx.example.org"
+                    className="w-full h-10 px-3 text-sm font-mono rounded-md border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-[#080B10] text-neutral-950 dark:text-white focus:outline-none focus:border-neutral-950 dark:focus:border-white"
+                  />
+                </div>
+              )}
+
+              <div className="space-y-2">
+                <label
+                  htmlFor="search-api-key"
+                  className="block text-sm font-medium text-slate-800 dark:text-slate-200"
+                >
+                  {searchDef.name}{' '}
+                  {searchDef.optionalKey
+                    ? isEn
+                      ? 'Bearer Token (optional)'
+                      : 'Bearer-Token (optional)'
+                    : isEn
+                      ? 'API Key'
+                      : 'API-Schlüssel'}
+                </label>
+
+                <div className="flex items-center gap-2">
+                  <div className="relative flex-1">
+                    <input
+                      id="search-api-key"
+                      type={showSearchKey ? 'text' : 'password'}
+                      value={searchKeyInput}
+                      onChange={(e) => setSearchKeyInput(e.target.value)}
+                      placeholder={
+                        status.search?.provider === searchProviderInput && status.search?.keyPreview
+                          ? isEn
+                            ? 'Enter a new key to replace'
+                            : 'Neuen Schlüssel zum Überschreiben eingeben'
+                          : searchDef.keyPlaceholder
+                      }
+                      autoComplete="off"
+                      className="w-full h-10 pl-3 pr-10 text-sm font-mono rounded-md border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-[#080B10] text-neutral-950 dark:text-white focus:outline-none focus:border-neutral-950 dark:focus:border-white"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowSearchKey((v) => !v)}
+                      aria-label={
+                        showSearchKey
+                          ? isEn
+                            ? 'Hide key'
+                            : 'Schlüssel verbergen'
+                          : isEn
+                            ? 'Show key'
+                            : 'Schlüssel anzeigen'
+                      }
+                      className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 text-neutral-400 hover:text-neutral-700 dark:hover:text-neutral-200 cursor-pointer"
+                    >
+                      {showSearchKey ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                    </button>
+                  </div>
+
+                  <button
+                    type="button"
+                    disabled={
+                      savingSearch ||
+                      (searchProviderInput === 'searxng'
+                        ? !searxngUrlInput.trim()
+                        : !searchKeyInput.trim())
+                    }
+                    onClick={handleSaveSearch}
+                    className="h-10 px-4 text-xs font-semibold rounded-md bg-neutral-950 dark:bg-white text-white dark:text-neutral-950 hover:bg-neutral-800 dark:hover:bg-neutral-100 disabled:opacity-45 disabled:cursor-not-allowed whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    {savingSearch ? (
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                    ) : isEn ? (
+                      'Verify & save'
+                    ) : (
+                      'Prüfen & speichern'
+                    )}
+                  </button>
+                </div>
+
+                {status.search?.configuredProviders?.includes(searchProviderInput) && (
+                  <div className="pt-1">
+                    <button
+                      type="button"
+                      disabled={removingSearch}
+                      onClick={handleRemoveSearchKey}
+                      className="inline-flex items-center gap-1.5 text-xs font-medium text-rose-700 dark:text-rose-400 hover:underline cursor-pointer"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                      {isEn
+                        ? `Remove stored ${searchDef.shortName} config`
+                        : `Hinterlegte ${searchDef.shortName}-Konfiguration entfernen`}
+                    </button>
+                  </div>
+                )}
+              </div>
+
+              {searchError && (
+                <div className="p-3 rounded-lg border border-rose-200 dark:border-rose-900/70 bg-rose-50 dark:bg-rose-950/40 text-xs text-rose-800 dark:text-rose-200">
+                  {searchError}
+                </div>
+              )}
+
+              {searchNotice && (
+                <div className="flex items-center gap-1.5 text-xs font-medium text-emerald-700 dark:text-emerald-400">
+                  <Check className="w-3.5 h-3.5" />
+                  <span>{searchNotice}</span>
+                </div>
+              )}
+
+              <div className="pt-4 border-t border-neutral-200 dark:border-neutral-800 text-xs text-neutral-500 dark:text-neutral-400 leading-relaxed space-y-1.5">
+                <p className="font-medium text-neutral-800 dark:text-neutral-200">
+                  {isEn ? 'How Web Search works in Chat' : 'So funktioniert die Websuche im Chat'}
+                </p>
+                <p>
+                  {isEn
+                    ? 'When Web Search is enabled in the chat composer, üxz fetches live results via your chosen search provider first, injects verified excerpts with numbered source references [1], [2]… into the model context, and displays clickable sources above the answer.'
+                    : 'Ist die Websuche im Chat-Eingabefeld aktiviert, ruft üxz zuerst aktuelle Treffer über deinen Such-Anbieter ab, übergibt die Textauszüge mit nummerierten Quellen [1], [2]… an das Sprachmodell und zeigt klickbare Quellen oberhalb der Antwort an.'}
+                </p>
+              </div>
+            </section>
+          ) : (
+            <>
           {/* Provider selection & credentials */}
           <section className="pb-6 border-b border-neutral-200 dark:border-neutral-800 space-y-4">
             <div className="space-y-2">
@@ -1160,6 +1546,8 @@ export function OpenRouterDrawer({
               </button>
             )}
           </section>
+            </>
+          )}
         </div>
       </motion.aside>
     </div>

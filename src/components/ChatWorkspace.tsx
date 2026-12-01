@@ -1,0 +1,1775 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  ArrowUp,
+  Brain,
+  Check,
+  ChevronDown,
+  ChevronLeft,
+  ChevronRight,
+  Copy,
+  Download,
+  ExternalLink,
+  FileText,
+  Globe,
+  Languages,
+  Loader2,
+  Mic,
+  MicOff,
+  PanelLeft,
+  PanelLeftClose,
+  Paperclip,
+  Pencil,
+  PenLine,
+  Plus,
+  RefreshCw,
+  Search,
+  SlidersHorizontal,
+  Square,
+  Trash2,
+  Volume2,
+  VolumeX,
+  X,
+} from 'lucide-react';
+import {
+  clearChatSessions,
+  deleteChatSession,
+  executeWebSearch,
+  fetchChatSessions,
+  saveChatSession,
+  streamChatRequest,
+} from '../lib/apiClient';
+import { useUiLang } from '../lib/i18n';
+import { getProviderDefinition } from '../lib/providers';
+import { getSearchProviderDefinition } from '../lib/searchProviders';
+import { ChatMarkdown } from './ChatMarkdown';
+import type {
+  ChatAttachment,
+  ChatMessage,
+  ChatReplyVersion,
+  ChatSearchSource,
+  ChatSession,
+  OpenRouterStatus,
+  WritingPreferences,
+} from '../types';
+
+interface ChatWorkspaceProps {
+  status: OpenRouterStatus;
+  preferences: WritingPreferences;
+  onOpenSettings: (tab?: 'llm' | 'search') => void;
+  onSendToEditor: (text: string) => void;
+  onSendToTranslate: (text: string) => void;
+}
+
+const ACCEPTED_FILE_EXTENSIONS = new Set([
+  '.txt',
+  '.md',
+  '.markdown',
+  '.csv',
+  '.json',
+  '.ts',
+  '.tsx',
+  '.js',
+  '.jsx',
+  '.py',
+  '.html',
+  '.css',
+  '.yaml',
+  '.yml',
+  '.log',
+  '.sql',
+  '.xml',
+]);
+
+interface SpeechRecognitionInstance {
+  lang: string;
+  interimResults: boolean;
+  continuous: boolean;
+  start: () => void;
+  stop: () => void;
+  onresult: ((e: { results: ArrayLike<{ 0: { transcript: string }; isFinal: boolean }> }) => void) | null;
+  onerror: ((e: { error?: string }) => void) | null;
+  onend: (() => void) | null;
+}
+
+type SpeechRecognitionCtor = new () => SpeechRecognitionInstance;
+
+function getSpeechRecognitionCtor(): SpeechRecognitionCtor | null {
+  if (typeof window === 'undefined') return null;
+  const w = window as unknown as {
+    SpeechRecognition?: unknown;
+    webkitSpeechRecognition?: unknown;
+  };
+  return (w.SpeechRecognition || w.webkitSpeechRecognition || null) as SpeechRecognitionCtor | null;
+}
+
+function getEffectiveAssistantState(msg: ChatMessage): {
+  content: string;
+  reasoning?: string;
+  model?: string;
+  sources?: ChatSearchSource[];
+  versionIndex: number;
+  versionCount: number;
+} {
+  if (msg.versions && msg.versions.length > 0) {
+    const idx = Math.min(msg.versions.length - 1, Math.max(0, msg.activeVersionIndex ?? msg.versions.length - 1));
+    const v = msg.versions[idx];
+    return {
+      content: v.content,
+      reasoning: v.reasoning,
+      model: v.model ?? msg.model,
+      sources: v.sources ?? msg.sources,
+      versionIndex: idx,
+      versionCount: msg.versions.length,
+    };
+  }
+  return {
+    content: msg.content,
+    reasoning: msg.reasoning,
+    model: msg.model,
+    sources: msg.sources,
+    versionIndex: 0,
+    versionCount: 1,
+  };
+}
+
+function buildUserTurnWithContext(msg: ChatMessage, sources?: ChatSearchSource[]): string {
+  const parts: string[] = [];
+  if (msg.attachments && msg.attachments.length > 0) {
+    const attachedBlocks = msg.attachments
+      .map((a) => `### Datei: ${a.name}\n\`\`\`\n${a.content}\n\`\`\``)
+      .join('\n\n');
+    parts.push(`Angehängte Dateien:\n${attachedBlocks}`);
+  }
+  if (sources && sources.length > 0) {
+    const sourceLines = sources
+      .map((s, idx) => `[${idx + 1}] ${s.title} (${s.url})\n${s.snippet}`)
+      .join('\n\n');
+    parts.push(
+      `Aktuelle Websuche-Ergebnisse (beziehe dich bei Fakten mit [1], [2]… auf diese Quellen):\n${sourceLines}`
+    );
+  }
+  parts.push(msg.content);
+  return parts.join('\n\n');
+}
+
+function createEmptySession(title = 'Neuer Chat'): ChatSession {
+  const now = new Date().toISOString();
+  return {
+    id: `chat_${crypto.randomUUID().replace(/-/g, '').slice(0, 16)}`,
+    title,
+    systemPrompt: '',
+    temperature: 0.6,
+    createdAt: now,
+    updatedAt: now,
+    messages: [],
+  };
+}
+
+export function ChatWorkspace({
+  status,
+  preferences,
+  onOpenSettings,
+  onSendToEditor,
+  onSendToTranslate,
+}: ChatWorkspaceProps) {
+  const { uiLang } = useUiLang();
+  const isEn = uiLang === 'en';
+  const providerDef = getProviderDefinition(status.provider);
+  const searchDef = status.search ? getSearchProviderDefinition(status.search.provider) : null;
+
+  const [sessions, setSessions] = useState<ChatSession[]>([]);
+  const [sessionsLoading, setSessionsLoading] = useState(true);
+  const [activeSessionId, setActiveSessionId] = useState<string>('');
+  const [draftSession, setDraftSession] = useState<ChatSession>(() =>
+    createEmptySession(isEn ? 'New Chat' : 'Neuer Chat')
+  );
+
+  const [sidebarOpen, setSidebarOpen] = useState(true);
+  const [sidebarSearch, setSidebarSearch] = useState('');
+  const [renamingId, setRenamingId] = useState<string | null>(null);
+  const [renameValue, setRenameValue] = useState('');
+  const [confirmClearChats, setConfirmClearChats] = useState(false);
+
+  const [optionsOpen, setOptionsOpen] = useState(false);
+  const [applyPreferences, setApplyPreferences] = useState(true);
+  const [webSearchEnabled, setWebSearchEnabled] = useState(false);
+  const [searchingWeb, setSearchingWeb] = useState(false);
+
+  const [inputText, setInputText] = useState('');
+  const [pendingAttachments, setPendingAttachments] = useState<ChatAttachment[]>([]);
+  const [dragOver, setDragOver] = useState(false);
+
+  const [isStreaming, setIsStreaming] = useState(false);
+  const [streamingSessionId, setStreamingSessionId] = useState<string | null>(null);
+  const [retryNotice, setRetryNotice] = useState<{ attempt: number; waitSeconds: number } | null>(null);
+  const [chatError, setChatError] = useState<string | null>(null);
+
+  const [editingMessageId, setEditingMessageId] = useState<string | null>(null);
+  const [editingMessageText, setEditingMessageText] = useState('');
+
+  const [collapsedReasoning, setCollapsedReasoning] = useState<Record<string, boolean>>({});
+  const [expandedSources, setExpandedSources] = useState<Record<string, boolean>>({});
+  const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [speakingId, setSpeakingId] = useState<string | null>(null);
+  const [isDictating, setIsDictating] = useState(false);
+
+  const abortRef = useRef<AbortController | null>(null);
+  const recognitionRef = useRef<SpeechRecognitionInstance | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const messagesEndRef = useRef<HTMLDivElement | null>(null);
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+
+  const speechSupported = useMemo(() => Boolean(getSpeechRecognitionCtor()), []);
+
+  const activeSession = useMemo(() => {
+    return sessions.find((s) => s.id === activeSessionId) ?? draftSession;
+  }, [sessions, activeSessionId, draftSession]);
+
+  const systemPresets = useMemo(
+    () => [
+      {
+        id: 'default',
+        label: isEn ? 'Balanced Assistant' : 'Allround-Assistent',
+        prompt: '',
+      },
+      {
+        id: 'editor',
+        label: isEn ? 'Editorial & Style Coach' : 'Stil- & Lektorats-Coach',
+        prompt: isEn
+          ? 'You are a meticulous senior editor. Critique clarity, rhythm, structure, and word choice precisely, offering concrete before/after rewrites.'
+          : 'Du bist ein präziser Cheflektor. Analysiere Klarheit, Rhythmus, Struktur und Wortwahl konstruktiv und liefere konkrete Vorher/Nachher-Verbesserungen.',
+      },
+      {
+        id: 'research',
+        label: isEn ? 'Fact-Checked Analyst' : 'Fakten-Analyst',
+        prompt: isEn
+          ? 'Verify claims rigorously, distinguish established facts from uncertainty, cite provided search sources inline as [1], [2], and structure findings cleanly.'
+          : 'Prüfe Aussagen kritisch, trenne belegte Fakten von offenen Punkten, zitiere Webquellen als [1], [2] und strukturiere Ergebnisse klar.',
+      },
+      {
+        id: 'code',
+        label: isEn ? 'TypeScript & Systems Engineer' : 'TypeScript- & System-Architekt',
+        prompt: isEn
+          ? 'Act as a principal software engineer. Spot edge cases, security boundaries, and performance bottlenecks concisely with clean, typed code blocks.'
+          : 'Handle als Senior Software Engineer. Erkenne Edge-Cases, Sicherheitslücken und Performance-Engpässe präzise mit sauberen, typisierten Code-Beispielen.',
+      },
+    ],
+    [isEn]
+  );
+
+  // Load saved chats on mount
+  useEffect(() => {
+    let active = true;
+    fetchChatSessions()
+      .then((loaded) => {
+        if (!active) return;
+        setSessions(loaded);
+        if (loaded.length > 0) {
+          setActiveSessionId(loaded[0].id);
+        }
+      })
+      .finally(() => {
+        if (active) setSessionsLoading(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  // Stop speech synthesis & streaming on unmount
+  useEffect(() => {
+    return () => {
+      abortRef.current?.abort();
+      recognitionRef.current?.stop();
+      if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+        window.speechSynthesis.cancel();
+      }
+    };
+  }, []);
+
+  // Auto-resize textarea
+  useEffect(() => {
+    const el = textareaRef.current;
+    if (!el) return;
+    el.style.height = 'auto';
+    el.style.height = `${Math.min(200, Math.max(44, el.scrollHeight))}px`;
+  }, [inputText]);
+
+  const scrollToBottom = useCallback(() => {
+    messagesEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
+  }, []);
+
+  const persistSessionState = useCallback(async (nextSession: ChatSession) => {
+    setSessions((prev) => {
+      const others = prev.filter((s) => s.id !== nextSession.id);
+      return [nextSession, ...others].sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt));
+    });
+    setActiveSessionId(nextSession.id);
+    const savedList = await saveChatSession(nextSession).catch(() => []);
+    if (savedList.length > 0) {
+      setSessions(savedList);
+    }
+  }, []);
+
+  function updateSessionMetadata(patch: Partial<Pick<ChatSession, 'title' | 'systemPrompt' | 'temperature'>>) {
+    const updated: ChatSession = {
+      ...activeSession,
+      ...patch,
+      updatedAt: new Date().toISOString(),
+    };
+    if (sessions.some((s) => s.id === updated.id)) {
+      void persistSessionState(updated);
+    } else {
+      setDraftSession(updated);
+    }
+  }
+
+  function handleNewChat() {
+    if (isStreaming) {
+      abortRef.current?.abort();
+    }
+    const fresh = createEmptySession(isEn ? 'New Chat' : 'Neuer Chat');
+    fresh.systemPrompt = activeSession.systemPrompt;
+    fresh.temperature = activeSession.temperature;
+    setDraftSession(fresh);
+    setActiveSessionId('');
+    setChatError(null);
+    setEditingMessageId(null);
+    setPendingAttachments([]);
+    textareaRef.current?.focus();
+  }
+
+  async function handleDeleteSession(id: string) {
+    if (streamingSessionId === id) {
+      abortRef.current?.abort();
+    }
+    const updated = await deleteChatSession(id);
+    setSessions(updated);
+    if (activeSessionId === id) {
+      if (updated.length > 0) {
+        setActiveSessionId(updated[0].id);
+      } else {
+        setActiveSessionId('');
+        setDraftSession(createEmptySession(isEn ? 'New Chat' : 'Neuer Chat'));
+      }
+    }
+  }
+
+  async function handleClearAllChats() {
+    if (isStreaming) abortRef.current?.abort();
+    await clearChatSessions();
+    setSessions([]);
+    setActiveSessionId('');
+    setDraftSession(createEmptySession(isEn ? 'New Chat' : 'Neuer Chat'));
+    setConfirmClearChats(false);
+  }
+
+  async function handleFilesAdded(files: FileList | File[]) {
+    const nextList: ChatAttachment[] = [];
+    for (const file of Array.from(files).slice(0, 5 - pendingAttachments.length)) {
+      const ext = file.name.includes('.') ? '.' + file.name.split('.').pop()!.toLowerCase() : '';
+      if (!ACCEPTED_FILE_EXTENSIONS.has(ext) && !file.type.startsWith('text/')) {
+        setChatError(
+          isEn
+            ? `Unsupported file format (${file.name}). Please attach text, markdown, code, JSON, or CSV files.`
+            : `Nicht unterstütztes Dateiformat (${file.name}). Bitte Text-, Markdown-, Code-, JSON- oder CSV-Dateien anhängen.`
+        );
+        continue;
+      }
+      if (file.size > 250_000) {
+        setChatError(
+          isEn
+            ? `${file.name} is too large (max. 250 KB for prompt context).`
+            : `${file.name} ist zu groß (max. 250 KB für den Chat-Kontext).`
+        );
+        continue;
+      }
+      try {
+        const text = await file.text();
+        nextList.push({
+          id: `att_${crypto.randomUUID().slice(0, 10)}`,
+          name: file.name.slice(0, 120),
+          size: file.size,
+          content: text.slice(0, 24000),
+        });
+      } catch {
+        // ignore unreadable file
+      }
+    }
+    if (nextList.length > 0) {
+      setPendingAttachments((prev) => [...prev, ...nextList].slice(0, 5));
+    }
+  }
+
+  async function runAssistantTurn(baseSession: ChatSession, targetAssistantMsgId: string) {
+    if (!status.configured) {
+      setChatError(
+        isEn
+          ? 'Please configure an AI provider & API key first.'
+          : 'Bitte hinterlege zuerst einen KI-Anbieter & API-Schlüssel.'
+      );
+      onOpenSettings('llm');
+      return;
+    }
+
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+
+    setIsStreaming(true);
+    setStreamingSessionId(baseSession.id);
+    setChatError(null);
+    setRetryNotice(null);
+
+    const lastUserIdx = [...baseSession.messages].reverse().findIndex((m) => m.role === 'user');
+    const actualUserIdx = lastUserIdx >= 0 ? baseSession.messages.length - 1 - lastUserIdx : -1;
+    const latestUserMsg = actualUserIdx >= 0 ? baseSession.messages[actualUserIdx] : null;
+
+    let liveSources: ChatSearchSource[] | undefined;
+    let searchQueryUsed: string | undefined;
+
+    if (webSearchEnabled && latestUserMsg) {
+      setSearchingWeb(true);
+      searchQueryUsed = latestUserMsg.content.trim().slice(0, 220);
+      const searchRes = await executeWebSearch(searchQueryUsed, 5, controller.signal);
+      setSearchingWeb(false);
+      if (controller.signal.aborted) {
+        setIsStreaming(false);
+        setStreamingSessionId(null);
+        return;
+      }
+      if (!searchRes.ok) {
+        if (searchRes.notConfigured) {
+          setChatError(searchRes.error);
+          setIsStreaming(false);
+          setStreamingSessionId(null);
+          onOpenSettings('search');
+          return;
+        }
+        setChatError(searchRes.error);
+      } else {
+        liveSources = searchRes.sources;
+      }
+    }
+
+    // Build payload history up to the last user message
+    const conversationMessages = baseSession.messages
+      .slice(0, actualUserIdx + 1)
+      .map((m, idx) => {
+        if (m.role === 'assistant') {
+          const eff = getEffectiveAssistantState(m);
+          return { role: 'assistant' as const, content: eff.content };
+        }
+        return {
+          role: 'user' as const,
+          content: buildUserTurnWithContext(m, idx === actualUserIdx ? liveSources : undefined),
+        };
+      })
+      .filter((m) => m.content.trim().length > 0);
+
+    const updateAssistantPlaceholder = (patch: {
+      content?: string;
+      reasoning?: string;
+      done?: boolean;
+    }) => {
+      setSessions((prev) =>
+        prev.map((s) => {
+          if (s.id !== baseSession.id) return s;
+          return {
+            ...s,
+            updatedAt: new Date().toISOString(),
+            messages: s.messages.map((m) => {
+              if (m.id !== targetAssistantMsgId) return m;
+              if (m.versions && m.versions.length > 0) {
+                const idx = m.versions.length - 1;
+                const nextVersions = m.versions.map((v, i) =>
+                  i === idx
+                    ? {
+                        ...v,
+                        content: patch.content ?? v.content,
+                        reasoning: patch.reasoning !== undefined ? patch.reasoning : v.reasoning,
+                        sources: liveSources ?? v.sources,
+                      }
+                    : v
+                );
+                return {
+                  ...m,
+                  content: patch.content ?? m.content,
+                  reasoning: patch.reasoning !== undefined ? patch.reasoning : m.reasoning,
+                  sources: liveSources ?? m.sources,
+                  searchQuery: searchQueryUsed ?? m.searchQuery,
+                  versions: nextVersions,
+                  activeVersionIndex: idx,
+                };
+              }
+              return {
+                ...m,
+                content: patch.content ?? m.content,
+                reasoning: patch.reasoning !== undefined ? patch.reasoning : m.reasoning,
+                sources: liveSources ?? m.sources,
+                searchQuery: searchQueryUsed ?? m.searchQuery,
+              };
+            }),
+          };
+        })
+      );
+    };
+
+    // Attach search sources right away so user sees citations even while streaming
+    if (liveSources) {
+      updateAssistantPlaceholder({});
+    }
+
+    let finalSessionSnapshot = baseSession;
+
+    try {
+      const result = await streamChatRequest({
+        messages: conversationMessages,
+        systemPrompt: baseSession.systemPrompt,
+        applyPreferences,
+        temperature: baseSession.temperature ?? 0.6,
+        model: status.model,
+        preferences,
+        signal: controller.signal,
+        onDelta: (accText) => {
+          updateAssistantPlaceholder({ content: accText });
+        },
+        onReasoningDelta: (accReasoning) => {
+          updateAssistantPlaceholder({ reasoning: accReasoning });
+        },
+        onRetryNotice: setRetryNotice,
+      });
+
+      if (!result.ok) {
+        if (!controller.signal.aborted) {
+          setChatError(result.error);
+        }
+        return;
+      }
+
+      setSessions((prev) => {
+        const updated = prev.map((s) => {
+          if (s.id !== baseSession.id) return s;
+          const nextSess: ChatSession = {
+            ...s,
+            updatedAt: new Date().toISOString(),
+            messages: s.messages.map((m) => {
+              if (m.id !== targetAssistantMsgId) return m;
+              if (m.versions && m.versions.length > 0) {
+                const idx = m.versions.length - 1;
+                const nextVersions = m.versions.map((v, i) =>
+                  i === idx
+                    ? {
+                        ...v,
+                        content: result.text,
+                        reasoning: result.reasoning || undefined,
+                        model: status.model,
+                        sources: liveSources,
+                      }
+                    : v
+                );
+                return {
+                  ...m,
+                  content: result.text,
+                  reasoning: result.reasoning || undefined,
+                  model: status.model,
+                  sources: liveSources,
+                  searchQuery: searchQueryUsed,
+                  versions: nextVersions,
+                  activeVersionIndex: idx,
+                };
+              }
+              return {
+                ...m,
+                content: result.text,
+                reasoning: result.reasoning || undefined,
+                model: status.model,
+                sources: liveSources,
+                searchQuery: searchQueryUsed,
+              };
+            }),
+          };
+          finalSessionSnapshot = nextSess;
+          return nextSess;
+        });
+        return updated;
+      });
+
+      await saveChatSession(finalSessionSnapshot);
+    } catch (err) {
+      if (!controller.signal.aborted) {
+        setChatError(err instanceof Error ? err.message : 'Streaming fehlgeschlagen.');
+      }
+    } finally {
+      setIsStreaming(false);
+      setStreamingSessionId(null);
+      setSearchingWeb(false);
+      setRetryNotice(null);
+    }
+  }
+
+  async function handleSendMessage(overrideText?: string) {
+    const rawText = (overrideText ?? inputText).trim();
+    if ((!rawText && pendingAttachments.length === 0) || isStreaming) return;
+
+    const now = new Date().toISOString();
+    const userMsg: ChatMessage = {
+      id: `msg_${crypto.randomUUID().slice(0, 12)}`,
+      role: 'user',
+      content: rawText,
+      attachments: pendingAttachments.length > 0 ? [...pendingAttachments] : undefined,
+      createdAt: now,
+    };
+    const assistantMsgId = `msg_${crypto.randomUUID().slice(0, 12)}`;
+    const assistantMsg: ChatMessage = {
+      id: assistantMsgId,
+      role: 'assistant',
+      content: '',
+      model: status.model,
+      createdAt: now,
+    };
+
+    const isFirstTurn = activeSession.messages.length === 0;
+    const derivedTitle = isFirstTurn
+      ? (rawText || pendingAttachments[0]?.name || (isEn ? 'New Chat' : 'Neuer Chat'))
+          .replace(/\s+/g, ' ')
+          .slice(0, 56)
+      : activeSession.title;
+
+    const nextSession: ChatSession = {
+      ...activeSession,
+      title: derivedTitle,
+      updatedAt: now,
+      messages: [...activeSession.messages, userMsg, assistantMsg],
+    };
+
+    setInputText('');
+    setPendingAttachments([]);
+    await persistSessionState(nextSession);
+    setTimeout(scrollToBottom, 40);
+    await runAssistantTurn(nextSession, assistantMsgId);
+  }
+
+  async function handleRegenerate(assistantMsgIndex: number) {
+    if (isStreaming) return;
+    const targetMsg = activeSession.messages[assistantMsgIndex];
+    if (!targetMsg || targetMsg.role !== 'assistant') return;
+
+    const prevEff = getEffectiveAssistantState(targetMsg);
+    const existingVersions: ChatReplyVersion[] =
+      targetMsg.versions && targetMsg.versions.length > 0
+        ? [...targetMsg.versions]
+        : prevEff.content || prevEff.reasoning
+          ? [
+              {
+                content: prevEff.content,
+                reasoning: prevEff.reasoning,
+                model: prevEff.model,
+                sources: prevEff.sources,
+                createdAt: targetMsg.createdAt,
+              },
+            ]
+          : [];
+
+    const newVersion: ChatReplyVersion = {
+      content: '',
+      model: status.model,
+      createdAt: new Date().toISOString(),
+    };
+    const nextVersions = [...existingVersions, newVersion];
+
+    const truncatedMessages = activeSession.messages.slice(0, assistantMsgIndex + 1).map((m, i) =>
+      i === assistantMsgIndex
+        ? {
+            ...m,
+            content: '',
+            reasoning: undefined,
+            model: status.model,
+            versions: nextVersions,
+            activeVersionIndex: nextVersions.length - 1,
+          }
+        : m
+    );
+
+    const nextSession: ChatSession = {
+      ...activeSession,
+      updatedAt: new Date().toISOString(),
+      messages: truncatedMessages,
+    };
+    await persistSessionState(nextSession);
+    await runAssistantTurn(nextSession, targetMsg.id);
+  }
+
+  async function handleSaveEditedUserMessage(userMsgIndex: number) {
+    const trimmed = editingMessageText.trim();
+    if (!trimmed || isStreaming) return;
+    const now = new Date().toISOString();
+    const target = activeSession.messages[userMsgIndex];
+    if (!target || target.role !== 'user') return;
+
+    const assistantMsgId = `msg_${crypto.randomUUID().slice(0, 12)}`;
+    const updatedUserMsg: ChatMessage = {
+      ...target,
+      content: trimmed,
+      createdAt: now,
+    };
+    const assistantMsg: ChatMessage = {
+      id: assistantMsgId,
+      role: 'assistant',
+      content: '',
+      model: status.model,
+      createdAt: now,
+    };
+
+    const nextSession: ChatSession = {
+      ...activeSession,
+      updatedAt: now,
+      messages: [...activeSession.messages.slice(0, userMsgIndex), updatedUserMsg, assistantMsg],
+    };
+
+    setEditingMessageId(null);
+    setEditingMessageText('');
+    await persistSessionState(nextSession);
+    await runAssistantTurn(nextSession, assistantMsgId);
+  }
+
+  function handleSwitchVersion(msgId: string, nextIndex: number) {
+    const nextSession: ChatSession = {
+      ...activeSession,
+      messages: activeSession.messages.map((m) => {
+        if (m.id !== msgId || !m.versions || m.versions.length === 0) return m;
+        const clamped = Math.min(m.versions.length - 1, Math.max(0, nextIndex));
+        const ver = m.versions[clamped];
+        return {
+          ...m,
+          content: ver.content,
+          reasoning: ver.reasoning,
+          model: ver.model ?? m.model,
+          sources: ver.sources ?? m.sources,
+          activeVersionIndex: clamped,
+        };
+      }),
+    };
+    void persistSessionState(nextSession);
+  }
+
+  async function handleCopy(id: string, text: string) {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedId(id);
+      setTimeout(() => setCopiedId((curr) => (curr === id ? null : curr)), 1600);
+    } catch {
+      // ignore
+    }
+  }
+
+  function handleSpeak(id: string, text: string) {
+    if (typeof window === 'undefined' || !('speechSynthesis' in window)) return;
+    if (speakingId === id) {
+      window.speechSynthesis.cancel();
+      setSpeakingId(null);
+      return;
+    }
+    window.speechSynthesis.cancel();
+    const plain = text
+      .replace(/```[\s\S]*?```/g, '')
+      .replace(/[#>*_`~]/g, '')
+      .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
+      .trim();
+    if (!plain) return;
+    const utterance = new SpeechSynthesisUtterance(plain);
+    utterance.lang = isEn ? 'en-US' : 'de-DE';
+    utterance.onend = () => setSpeakingId((curr) => (curr === id ? null : curr));
+    utterance.onerror = () => setSpeakingId((curr) => (curr === id ? null : curr));
+    setSpeakingId(id);
+    window.speechSynthesis.speak(utterance);
+  }
+
+  function handleToggleDictation() {
+    const Ctor = getSpeechRecognitionCtor();
+    if (!Ctor) return;
+    if (isDictating) {
+      recognitionRef.current?.stop();
+      setIsDictating(false);
+      return;
+    }
+    const rec = new Ctor();
+    rec.lang = isEn ? 'en-US' : 'de-DE';
+    rec.interimResults = false;
+    rec.continuous = true;
+    rec.onresult = (e) => {
+      let appended = '';
+      for (let i = 0; i < e.results.length; i++) {
+        if (e.results[i].isFinal) {
+          appended += e.results[i][0].transcript + ' ';
+        }
+      }
+      if (appended.trim()) {
+        setInputText((prev) => (prev ? `${prev.trimEnd()} ${appended.trim()}` : appended.trim()));
+      }
+    };
+    rec.onerror = () => setIsDictating(false);
+    rec.onend = () => setIsDictating(false);
+    recognitionRef.current = rec;
+    setIsDictating(true);
+    rec.start();
+  }
+
+  function handleExportSession(sess: ChatSession, format: 'md' | 'json') {
+    const safeTitle = (sess.title || 'chat').replace(/[^a-zA-Z0-9äöüÄÖÜß_-]+/g, '-').slice(0, 48);
+    let content: string;
+    let mime: string;
+    if (format === 'json') {
+      content = JSON.stringify(sess, null, 2);
+      mime = 'application/json;charset=utf-8';
+    } else {
+      const blocks = sess.messages.map((m) => {
+        if (m.role === 'user') return `## User\n\n${m.content}`;
+        const eff = getEffectiveAssistantState(m);
+        const parts = [`## Assistant (${eff.model || status.model})`];
+        if (eff.reasoning) {
+          parts.push(`<details>\n<summary>Denkprozess</summary>\n\n${eff.reasoning}\n\n</details>`);
+        }
+        parts.push(eff.content);
+        if (eff.sources && eff.sources.length > 0) {
+          parts.push(
+            `### Quellen\n` + eff.sources.map((s, idx) => `${idx + 1}. [${s.title}](${s.url})`).join('\n')
+          );
+        }
+        return parts.join('\n\n');
+      });
+      content = `# ${sess.title}\n\n` + blocks.join('\n\n---\n\n');
+      mime = 'text/markdown;charset=utf-8';
+    }
+    const blob = new Blob([content], { type: mime });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${safeTitle || 'uxz-chat'}.${format}`;
+    a.click();
+    URL.revokeObjectURL(url);
+  }
+
+  function handleToggleWebSearch() {
+    if (!status.search?.configured) {
+      onOpenSettings('search');
+      return;
+    }
+    setWebSearchEnabled((v) => !v);
+  }
+
+  const filteredSessions = useMemo(() => {
+    const q = sidebarSearch.trim().toLowerCase();
+    if (!q) return sessions;
+    return sessions.filter(
+      (s) =>
+        s.title.toLowerCase().includes(q) ||
+        s.messages.some((m) => m.content.toLowerCase().includes(q))
+    );
+  }, [sessions, sidebarSearch]);
+
+  const starterPrompts = useMemo(
+    () => [
+      {
+        title: isEn ? 'Editorial Critique' : 'Text-Lektorat',
+        subtitle: isEn ? 'Analyze tone, structure & clarity' : 'Ton, Struktur & Klarheit prüfen',
+        prompt: isEn
+          ? 'Review my upcoming paragraph for clarity, pacing, and unnecessary filler words—and suggest two sharper alternatives:'
+          : 'Prüfe bitte folgenden Absatz auf Klarheit, Rhythmus und Füllwörter und schlage zwei präzisere Varianten vor:\n\n„Unser neues System bietet grundsätzlich eine Vielzahl an flexiblen Möglichkeiten, die im Alltag durchaus hilfreich sein können.“',
+        useSearch: false,
+      },
+      {
+        title: isEn ? 'Deep Thinking Puzzle' : 'Deep Thinking Logik',
+        subtitle: isEn ? 'Step-by-step reasoning & edge cases' : 'Schritt-für-Schritt-Denkprozess',
+        prompt: isEn
+          ? 'Reason step by step: You have 3 API workers with rate limits of 20 req/min, 30 req/min, and 10 req/min. How should you schedule 120 tasks to finish in the shortest wall-clock time without triggering HTTP 429?'
+          : 'Denke Schritt für Schritt: Drei API-Worker dürfen 20, 30 bzw. 10 Requests/Minute senden. Wie verteilst du 120 gleich große Text-Chunks optimal für minimale Gesamtzeit ohne HTTP 429?',
+        useSearch: false,
+      },
+      {
+        title: isEn ? 'Code Architecture Check' : 'Code-Review',
+        subtitle: isEn ? 'Spot subtle bugs & race conditions' : 'Race-Conditions & Edge-Cases finden',
+        prompt: isEn
+          ? 'Explain three common race conditions in browser SSE streaming with React hooks and show a minimal AbortController pattern to prevent stale chunk overwrites.'
+          : 'Erkläre drei typische Race-Conditions beim SSE-Streaming in React-Hooks und zeige ein sauberes AbortController-Muster gegen veraltete Chunks.',
+        useSearch: false,
+      },
+      {
+        title: isEn ? 'Live Web Research' : 'Live-Webrecherche',
+        subtitle: status.search?.configured
+          ? `${searchDef?.shortName} · ${isEn ? 'ready' : 'bereit'}`
+          : isEn
+            ? 'Configure Tavily / Brave / SearXNG'
+            : 'Tavily / Brave / SearXNG anbinden',
+        prompt: isEn
+          ? 'Search for the latest open-weight reasoning models released in 2025/2026 and summarize their key benchmark strengths with citations.'
+          : 'Recherchiere aktuelle Open-Weight-Reasoning-Modelle (2025/2026) und fasse ihre Stärken knapp mit Quellen zusammen.',
+        useSearch: true,
+      },
+    ],
+    [isEn, status.search?.configured, searchDef?.shortName]
+  );
+
+  const shortModelName = status.model.split('/').pop() || status.model;
+
+  return (
+    <div
+      className="max-w-[1440px] mx-auto px-3 sm:px-6 py-4"
+      onDragOver={(e) => {
+        e.preventDefault();
+        setDragOver(true);
+      }}
+      onDragLeave={(e) => {
+        if (!e.currentTarget.contains(e.relatedTarget as Node)) {
+          setDragOver(false);
+        }
+      }}
+      onDrop={(e) => {
+        e.preventDefault();
+        setDragOver(false);
+        if (e.dataTransfer.files?.length) {
+          void handleFilesAdded(e.dataTransfer.files);
+        }
+      }}
+    >
+      <div className="relative flex h-[calc(100vh-11.5rem)] min-h-[540px] rounded-xl border border-neutral-200 dark:border-neutral-800 bg-white dark:bg-[#0B0F17] overflow-hidden shadow-xs">
+        {dragOver && (
+          <div className="absolute inset-0 z-30 bg-white/85 dark:bg-[#0B0F17]/85 backdrop-blur-xs flex items-center justify-center border-2 border-dashed border-neutral-900 dark:border-white rounded-xl pointer-events-none">
+            <div className="text-center space-y-1">
+              <Paperclip className="w-6 h-6 mx-auto text-neutral-900 dark:text-white" />
+              <p className="text-sm font-medium text-neutral-900 dark:text-white">
+                {isEn ? 'Drop text or code files to attach' : 'Text- oder Code-Dateien hier ablegen'}
+              </p>
+            </div>
+          </div>
+        )}
+
+        {/* Collapsible Conversations Sidebar */}
+        {sidebarOpen && (
+          <aside className="w-64 lg:w-72 shrink-0 border-r border-neutral-200 dark:border-neutral-800 bg-neutral-50/70 dark:bg-[#080B10] flex flex-col max-md:absolute max-md:inset-y-0 max-md:left-0 max-md:z-20 max-md:shadow-xl">
+            <div className="p-3 border-b border-neutral-200 dark:border-neutral-800 space-y-2.5">
+              <button
+                type="button"
+                onClick={handleNewChat}
+                className="w-full h-9 px-3 rounded-md bg-neutral-950 dark:bg-white text-white dark:text-neutral-950 text-xs font-semibold flex items-center justify-center gap-1.5 hover:opacity-90 transition-opacity cursor-pointer"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                <span>{isEn ? 'New Chat' : 'Neuer Chat'}</span>
+              </button>
+
+              <div className="relative">
+                <Search className="w-3.5 h-3.5 text-neutral-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
+                <input
+                  type="text"
+                  value={sidebarSearch}
+                  onChange={(e) => setSidebarSearch(e.target.value)}
+                  placeholder={isEn ? 'Search chats…' : 'Chats durchsuchen…'}
+                  className="w-full h-8 pl-8 pr-2.5 text-xs rounded-md border border-neutral-200 dark:border-neutral-800 bg-white dark:bg-[#0B0F17] text-neutral-900 dark:text-neutral-100 focus:outline-none focus:border-neutral-900 dark:focus:border-neutral-200"
+                />
+              </div>
+            </div>
+
+            <div className="flex-1 overflow-y-auto p-2 space-y-1">
+              {sessionsLoading ? (
+                <div className="py-8 text-center text-xs text-neutral-400">
+                  <Loader2 className="w-4 h-4 animate-spin mx-auto mb-1.5" />
+                  {isEn ? 'Loading…' : 'Lädt…'}
+                </div>
+              ) : filteredSessions.length === 0 ? (
+                <div className="py-8 px-3 text-center text-xs text-neutral-400 dark:text-neutral-500">
+                  {sessions.length === 0
+                    ? isEn
+                      ? 'No saved conversations yet.'
+                      : 'Noch keine Chats gespeichert.'
+                    : isEn
+                      ? 'No matching chats.'
+                      : 'Keine passenden Chats.'}
+                </div>
+              ) : (
+                filteredSessions.map((sess) => {
+                  const isActive = sess.id === activeSession.id;
+                  const isEditingThis = renamingId === sess.id;
+                  return (
+                    <div
+                      key={sess.id}
+                      className={`group flex items-center gap-1.5 px-2.5 py-2 rounded-md text-xs transition-colors ${
+                        isActive
+                          ? 'bg-neutral-200/80 dark:bg-neutral-800 text-neutral-950 dark:text-white font-medium'
+                          : 'text-neutral-700 dark:text-neutral-300 hover:bg-neutral-100 dark:hover:bg-neutral-900/70'
+                      }`}
+                    >
+                      {isEditingThis ? (
+                        <input
+                          type="text"
+                          autoFocus
+                          value={renameValue}
+                          onChange={(e) => setRenameValue(e.target.value)}
+                          onBlur={() => {
+                            const trimmed = renameValue.trim();
+                            if (trimmed) {
+                              void persistSessionState({
+                                ...sess,
+                                title: trimmed.slice(0, 100),
+                                updatedAt: new Date().toISOString(),
+                              });
+                            }
+                            setRenamingId(null);
+                          }}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter') (e.target as HTMLInputElement).blur();
+                            if (e.key === 'Escape') setRenamingId(null);
+                          }}
+                          className="flex-1 min-w-0 px-1.5 py-0.5 text-xs rounded border border-neutral-400 dark:border-neutral-600 bg-white dark:bg-[#0B0F17] focus:outline-none"
+                        />
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setActiveSessionId(sess.id);
+                            setChatError(null);
+                            setEditingMessageId(null);
+                          }}
+                          className="flex-1 min-w-0 text-left truncate cursor-pointer"
+                        >
+                          {sess.title}
+                        </button>
+                      )}
+
+                      <div className="flex items-center gap-0.5 opacity-0 group-hover:opacity-100 focus-within:opacity-100 transition-opacity shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setRenamingId(sess.id);
+                            setRenameValue(sess.title);
+                          }}
+                          aria-label={isEn ? 'Rename' : 'Umbenennen'}
+                          className="p-1 text-neutral-400 hover:text-neutral-900 dark:hover:text-white cursor-pointer"
+                        >
+                          <Pencil className="w-3 h-3" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleExportSession(sess, 'md')}
+                          aria-label={isEn ? 'Export Markdown' : 'Als Markdown exportieren'}
+                          className="p-1 text-neutral-400 hover:text-neutral-900 dark:hover:text-white cursor-pointer"
+                        >
+                          <Download className="w-3 h-3" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void handleDeleteSession(sess.id)}
+                          aria-label={isEn ? 'Delete chat' : 'Chat löschen'}
+                          className="p-1 text-neutral-400 hover:text-rose-600 dark:hover:text-rose-400 cursor-pointer"
+                        >
+                          <Trash2 className="w-3 h-3" />
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })
+              )}
+            </div>
+
+            {sessions.length > 0 && (
+              <div className="p-2.5 border-t border-neutral-200 dark:border-neutral-800 flex items-center justify-between text-[11px] text-neutral-500 dark:text-neutral-400">
+                <span className="font-mono tabular-nums">
+                  {sessions.length} {sessions.length === 1 ? 'Chat' : 'Chats'}
+                </span>
+                {confirmClearChats ? (
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => void handleClearAllChats()}
+                      className="text-rose-600 dark:text-rose-400 font-semibold hover:underline cursor-pointer"
+                    >
+                      {isEn ? 'Delete all' : 'Alle löschen'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setConfirmClearChats(false)}
+                      className="text-neutral-500 hover:underline cursor-pointer"
+                    >
+                      {isEn ? 'Cancel' : 'Nein'}
+                    </button>
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => setConfirmClearChats(true)}
+                    className="hover:text-rose-600 dark:hover:text-rose-400 cursor-pointer"
+                  >
+                    {isEn ? 'Clear all' : 'Leeren'}
+                  </button>
+                )}
+              </div>
+            )}
+          </aside>
+        )}
+
+        {/* Main Chat Area */}
+        <div className="flex-1 flex flex-col min-w-0">
+          {/* Header Strip */}
+          <div className="px-4 py-2.5 border-b border-neutral-200 dark:border-neutral-800 flex items-center justify-between gap-2 bg-white/70 dark:bg-[#0B0F17]/70">
+            <div className="flex items-center gap-2 min-w-0">
+              <button
+                type="button"
+                onClick={() => setSidebarOpen((v) => !v)}
+                aria-label={sidebarOpen ? (isEn ? 'Hide sidebar' : 'Seitenleiste ausblenden') : (isEn ? 'Show sidebar' : 'Seitenleiste einblenden')}
+                className="p-1.5 rounded-md border border-neutral-200 dark:border-neutral-800 text-neutral-600 dark:text-neutral-300 hover:text-neutral-950 dark:hover:text-white cursor-pointer"
+              >
+                {sidebarOpen ? <PanelLeftClose className="w-4 h-4" /> : <PanelLeft className="w-4 h-4" />}
+              </button>
+              <span className="text-sm font-semibold text-neutral-900 dark:text-neutral-100 truncate">
+                {activeSession.title}
+              </span>
+            </div>
+
+            <div className="flex items-center gap-1.5 shrink-0">
+              <button
+                type="button"
+                onClick={() => onOpenSettings('llm')}
+                className="inline-flex items-center gap-1.5 h-8 px-2.5 rounded-md border border-neutral-200 dark:border-neutral-800 text-xs font-mono text-neutral-700 dark:text-neutral-300 hover:border-neutral-900 dark:hover:border-neutral-200 cursor-pointer"
+              >
+                <span className="text-neutral-400">{providerDef.shortName}</span>
+                <span>·</span>
+                <span className="max-w-[130px] truncate">{shortModelName}</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => onOpenSettings('search')}
+                title={isEn ? 'Configure Web Search APIs' : 'Such-APIs einrichten'}
+                className={`inline-flex items-center gap-1.5 h-8 px-2.5 rounded-md border text-xs font-medium cursor-pointer ${
+                  status.search?.configured
+                    ? 'border-emerald-300 dark:border-emerald-900/70 text-emerald-800 dark:text-emerald-300 bg-emerald-50/50 dark:bg-emerald-950/20'
+                    : 'border-neutral-200 dark:border-neutral-800 text-neutral-600 dark:text-neutral-300 hover:border-neutral-900 dark:hover:border-neutral-200'
+                }`}
+              >
+                <Globe className="w-3.5 h-3.5" />
+                <span className="hidden sm:inline font-mono">
+                  {status.search?.configured && searchDef ? searchDef.shortName : isEn ? 'Search API' : 'Such-API'}
+                </span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setOptionsOpen((v) => !v)}
+                aria-expanded={optionsOpen}
+                className={`inline-flex items-center gap-1 h-8 px-2.5 rounded-md border text-xs font-medium cursor-pointer ${
+                  optionsOpen
+                    ? 'border-neutral-950 dark:border-white bg-neutral-950 dark:bg-white text-white dark:text-neutral-950'
+                    : 'border-neutral-200 dark:border-neutral-800 text-neutral-700 dark:text-neutral-300 hover:border-neutral-900 dark:hover:border-neutral-200'
+                }`}
+              >
+                <SlidersHorizontal className="w-3.5 h-3.5" />
+                <span className="hidden sm:inline">{isEn ? 'Prompt' : 'System'}</span>
+              </button>
+
+              {activeSession.messages.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => handleExportSession(activeSession, 'md')}
+                  title={isEn ? 'Export Markdown' : 'Als Markdown exportieren'}
+                  className="p-1.5 h-8 w-8 inline-flex items-center justify-center rounded-md border border-neutral-200 dark:border-neutral-800 text-neutral-600 dark:text-neutral-300 hover:border-neutral-900 dark:hover:border-neutral-200 cursor-pointer"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                </button>
+              )}
+            </div>
+          </div>
+
+          {/* Expandable System Prompt & Chat Options Bar */}
+          {optionsOpen && (
+            <div className="px-4 py-3.5 border-b border-neutral-200 dark:border-neutral-800 bg-neutral-50/80 dark:bg-[#080B10] space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {systemPresets.map((preset) => {
+                    const active = (activeSession.systemPrompt || '') === preset.prompt;
+                    return (
+                      <button
+                        key={preset.id}
+                        type="button"
+                        onClick={() => updateSessionMetadata({ systemPrompt: preset.prompt })}
+                        className={`px-2.5 py-1 text-xs rounded-md border transition-colors cursor-pointer ${
+                          active
+                            ? 'border-neutral-950 dark:border-white bg-neutral-950 dark:bg-white text-white dark:text-neutral-950 font-semibold'
+                            : 'border-neutral-200 dark:border-neutral-800 bg-white dark:bg-[#0B0F17] text-neutral-700 dark:text-neutral-300 hover:border-neutral-500'
+                        }`}
+                      >
+                        {preset.label}
+                      </button>
+                    );
+                  })}
+                </div>
+
+                <div className="flex items-center gap-4 text-xs">
+                  <label className="inline-flex items-center gap-1.5 text-neutral-700 dark:text-neutral-300 cursor-pointer select-none">
+                    <input
+                      type="checkbox"
+                      checked={applyPreferences}
+                      onChange={(e) => setApplyPreferences(e.target.checked)}
+                      className="rounded border-neutral-300 dark:border-neutral-700"
+                    />
+                    <span>{isEn ? 'Apply Glossary & Rules' : 'Wörterbuch & Regeln anwenden'}</span>
+                  </label>
+
+                  <label className="inline-flex items-center gap-2 text-neutral-700 dark:text-neutral-300 tabular-nums">
+                    <span>Temp</span>
+                    <input
+                      type="range"
+                      min={0}
+                      max={1.2}
+                      step={0.1}
+                      value={activeSession.temperature ?? 0.6}
+                      onChange={(e) => updateSessionMetadata({ temperature: Number(e.target.value) })}
+                      className="w-20 accent-neutral-950 dark:accent-white cursor-pointer"
+                    />
+                    <span className="font-mono w-6 text-right">
+                      {(activeSession.temperature ?? 0.6).toFixed(1)}
+                    </span>
+                  </label>
+                </div>
+              </div>
+
+              <textarea
+                rows={2}
+                value={activeSession.systemPrompt || ''}
+                onChange={(e) => updateSessionMetadata({ systemPrompt: e.target.value })}
+                placeholder={
+                  isEn
+                    ? 'Optional system instructions for this conversation…'
+                    : 'Optionale System-Instruktionen für diese Unterhaltung…'
+                }
+                className="w-full px-3 py-2 text-xs rounded-md border border-neutral-200 dark:border-neutral-800 bg-white dark:bg-[#0B0F17] text-neutral-900 dark:text-neutral-100 focus:outline-none focus:border-neutral-900 dark:focus:border-white resize-y"
+              />
+            </div>
+          )}
+
+          {/* Conversation Scroll Container */}
+          <div className="flex-1 overflow-y-auto px-4 sm:px-6 py-6">
+            <div className="max-w-3xl mx-auto space-y-6">
+              {activeSession.messages.length === 0 ? (
+                <div className="pt-6 sm:pt-12 space-y-8">
+                  <div className="space-y-2">
+                    <h1 className="font-display text-2xl font-semibold tracking-tight text-neutral-950 dark:text-white">
+                      {isEn ? 'üxz Chat & Web Research' : 'üxz Chat & Webrecherche'}
+                    </h1>
+                    <p className="text-sm text-neutral-600 dark:text-neutral-400">
+                      {isEn
+                        ? `Connected via ${providerDef.name} (${shortModelName}). Supports Deep Thinking, file context, live web citations, and instant handover to the Editor.`
+                        : `Verbunden über ${providerDef.name} (${shortModelName}). Mit Deep Thinking, Datei-Kontext, Live-Websuche und direkter Übergabe an Editor & Übersetzer.`}
+                    </p>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    {starterPrompts.map((item) => (
+                      <button
+                        key={item.title}
+                        type="button"
+                        onClick={() => {
+                          if (item.useSearch) {
+                            if (!status.search?.configured) {
+                              onOpenSettings('search');
+                              return;
+                            }
+                            setWebSearchEnabled(true);
+                          }
+                          setInputText(item.prompt);
+                          textareaRef.current?.focus();
+                        }}
+                        className="p-3.5 rounded-lg border border-neutral-200 dark:border-neutral-800 bg-neutral-50/50 dark:bg-[#080B10] hover:border-neutral-900 dark:hover:border-neutral-200 text-left transition-colors space-y-1 cursor-pointer"
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-xs font-semibold text-neutral-950 dark:text-white">
+                            {item.title}
+                          </span>
+                          {item.useSearch && <Globe className="w-3.5 h-3.5 text-neutral-400" />}
+                        </div>
+                        <p className="text-xs text-neutral-500 dark:text-neutral-400">{item.subtitle}</p>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              ) : (
+                activeSession.messages.map((msg, idx) => {
+                  const isUser = msg.role === 'user';
+                  if (isUser) {
+                    const isEditing = editingMessageId === msg.id;
+                    return (
+                      <div key={msg.id} className="group flex flex-col items-end gap-1.5">
+                        {msg.attachments && msg.attachments.length > 0 && (
+                          <div className="flex flex-wrap justify-end gap-1.5 max-w-[85%]">
+                            {msg.attachments.map((att, i) => (
+                              <span
+                                key={`${att.name}-${i}`}
+                                className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-mono rounded-md border border-neutral-200 dark:border-neutral-800 bg-neutral-50 dark:bg-neutral-900 text-neutral-600 dark:text-neutral-300"
+                              >
+                                <FileText className="w-3 h-3" />
+                                <span>{att.name}</span>
+                              </span>
+                            ))}
+                          </div>
+                        )}
+
+                        {isEditing ? (
+                          <div className="w-full max-w-[85%] rounded-lg border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-[#080B10] p-3 space-y-2">
+                            <textarea
+                              rows={3}
+                              value={editingMessageText}
+                              onChange={(e) => setEditingMessageText(e.target.value)}
+                              className="w-full text-sm bg-transparent text-neutral-950 dark:text-white focus:outline-none resize-y"
+                            />
+                            <div className="flex items-center justify-end gap-2">
+                              <button
+                                type="button"
+                                onClick={() => setEditingMessageId(null)}
+                                className="px-2.5 py-1 text-xs rounded border border-neutral-300 dark:border-neutral-700 text-neutral-600 dark:text-neutral-300 cursor-pointer"
+                              >
+                                {isEn ? 'Cancel' : 'Abbrechen'}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => void handleSaveEditedUserMessage(idx)}
+                                className="px-3 py-1 text-xs font-semibold rounded bg-neutral-950 dark:bg-white text-white dark:text-neutral-950 cursor-pointer"
+                              >
+                                {isEn ? 'Save & Resend' : 'Speichern & neu senden'}
+                              </button>
+                            </div>
+                          </div>
+                        ) : (
+                          <div className="max-w-[85%] rounded-xl px-4 py-2.5 bg-neutral-100 dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800 text-sm text-neutral-900 dark:text-neutral-100 whitespace-pre-wrap leading-relaxed">
+                            {msg.content}
+                          </div>
+                        )}
+
+                        {!isEditing && !isStreaming && (
+                          <div className="flex items-center gap-1 opacity-0 group-hover:opacity-100 transition-opacity text-neutral-400">
+                            <button
+                              type="button"
+                              onClick={() => void handleCopy(msg.id, msg.content)}
+                              aria-label={isEn ? 'Copy' : 'Kopieren'}
+                              className="p-1 hover:text-neutral-900 dark:hover:text-white cursor-pointer"
+                            >
+                              {copiedId === msg.id ? <Check className="w-3.5 h-3.5 text-emerald-500" /> : <Copy className="w-3.5 h-3.5" />}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setEditingMessageId(msg.id);
+                                setEditingMessageText(msg.content);
+                              }}
+                              aria-label={isEn ? 'Edit & resend' : 'Bearbeiten & neu senden'}
+                              className="p-1 hover:text-neutral-900 dark:hover:text-white cursor-pointer"
+                            >
+                              <Pencil className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  }
+
+                  // Assistant turn
+                  const eff = getEffectiveAssistantState(msg);
+                  const isCurrentlyStreamingMsg =
+                    isStreaming && streamingSessionId === activeSession.id && idx === activeSession.messages.length - 1;
+                  const reasoningCollapsed = Boolean(collapsedReasoning[msg.id]);
+                  const sourcesOpen = expandedSources[msg.id] ?? true;
+
+                  return (
+                    <div key={msg.id} className="space-y-2.5">
+                      <div className="flex items-center gap-2 text-[11px] font-mono text-neutral-400 dark:text-neutral-500">
+                        <span className="font-semibold text-neutral-700 dark:text-neutral-300">üxz</span>
+                        {eff.model && (
+                          <>
+                            <span aria-hidden="true">·</span>
+                            <span className="truncate max-w-[260px]">{eff.model}</span>
+                          </>
+                        )}
+                      </div>
+
+                      {/* Search Sources Panel */}
+                      {eff.sources && eff.sources.length > 0 && (
+                        <div className="rounded-lg border border-neutral-200 dark:border-neutral-800 bg-neutral-50/70 dark:bg-[#080B10] overflow-hidden">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setExpandedSources((prev) => ({ ...prev, [msg.id]: !sourcesOpen }))
+                            }
+                            className="w-full px-3 py-2 flex items-center justify-between gap-2 text-xs font-medium text-neutral-700 dark:text-neutral-300 hover:bg-neutral-100/80 dark:hover:bg-neutral-900/60 cursor-pointer"
+                          >
+                            <span className="inline-flex items-center gap-1.5">
+                              <Globe className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
+                              <span>
+                                {isEn ? 'Web Sources' : 'Web-Quellen'} ({eff.sources.length})
+                              </span>
+                            </span>
+                            {sourcesOpen ? (
+                              <ChevronDown className="w-3.5 h-3.5 text-neutral-400" />
+                            ) : (
+                              <ChevronRight className="w-3.5 h-3.5 text-neutral-400" />
+                            )}
+                          </button>
+
+                          {sourcesOpen && (
+                            <div className="px-3 pb-3 grid grid-cols-1 sm:grid-cols-2 gap-2">
+                              {eff.sources.map((src, sIdx) => {
+                                let host = src.url;
+                                try {
+                                  host = new URL(src.url).hostname.replace(/^www\./, '');
+                                } catch {
+                                  // keep url
+                                }
+                                return (
+                                  <a
+                                    key={`${src.url}-${sIdx}`}
+                                    href={src.url}
+                                    target="_blank"
+                                    rel="noopener noreferrer"
+                                    className="p-2 rounded-md border border-neutral-200 dark:border-neutral-800 bg-white dark:bg-[#0B0F17] hover:border-neutral-900 dark:hover:border-neutral-300 transition-colors block space-y-0.5"
+                                  >
+                                    <div className="flex items-center justify-between gap-1 text-[11px] font-mono text-neutral-400">
+                                      <span className="truncate">
+                                        [{sIdx + 1}] {host}
+                                      </span>
+                                      <ExternalLink className="w-2.5 h-2.5 shrink-0" />
+                                    </div>
+                                    <div className="text-xs font-medium text-neutral-900 dark:text-neutral-100 truncate">
+                                      {src.title}
+                                    </div>
+                                  </a>
+                                );
+                              })}
+                            </div>
+                          )}
+                        </div>
+                      )}
+
+                      {/* Deep Thinking Accordion (DeepSeek-style reasoning block) */}
+                      {eff.reasoning && eff.reasoning.trim().length > 0 && (
+                        <div className="rounded-lg border border-neutral-200 dark:border-neutral-800 bg-neutral-50/70 dark:bg-[#080B10] overflow-hidden">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setCollapsedReasoning((prev) => ({ ...prev, [msg.id]: !reasoningCollapsed }))
+                            }
+                            className="w-full px-3 py-2 flex items-center justify-between gap-2 text-xs font-medium text-neutral-700 dark:text-neutral-300 hover:bg-neutral-100/70 dark:hover:bg-neutral-900/50 cursor-pointer"
+                          >
+                            <span className="inline-flex items-center gap-1.5">
+                              {isCurrentlyStreamingMsg && !eff.content ? (
+                                <Loader2 className="w-3.5 h-3.5 animate-spin text-neutral-500" />
+                              ) : (
+                                <Brain className="w-3.5 h-3.5 text-neutral-500" />
+                              )}
+                              <span>
+                                {isCurrentlyStreamingMsg && !eff.content
+                                  ? isEn
+                                    ? 'Thinking…'
+                                    : 'Denkt nach…'
+                                  : isEn
+                                    ? 'Thinking Process'
+                                    : 'Denkprozess'}
+                              </span>
+                            </span>
+                            {reasoningCollapsed ? (
+                              <ChevronRight className="w-3.5 h-3.5 text-neutral-400" />
+                            ) : (
+                              <ChevronDown className="w-3.5 h-3.5 text-neutral-400" />
+                            )}
+                          </button>
+
+                          {!reasoningCollapsed && (
+                            <div className="px-3.5 py-2.5 border-t border-neutral-200/80 dark:border-neutral-800/80 text-xs leading-relaxed text-neutral-600 dark:text-neutral-400 whitespace-pre-wrap font-mono">
+                              {eff.reasoning}
+                            </div>
+                          )}
+                        </div>
+                      )}
+
+                      {/* Answer Content */}
+                      {isCurrentlyStreamingMsg && !eff.content && !eff.reasoning ? (
+                        <div className="flex items-center gap-2 py-2 text-xs text-neutral-500 dark:text-neutral-400">
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                          <span>
+                            {searchingWeb
+                              ? isEn
+                                ? `Searching ${searchDef?.name || 'the web'}…`
+                                : `Durchsuche ${searchDef?.name || 'das Web'}…`
+                              : isEn
+                                ? 'Generating response…'
+                                : 'Antwort wird generiert…'}
+                          </span>
+                        </div>
+                      ) : (
+                        <ChatMarkdown content={eff.content} />
+                      )}
+
+                      {/* Assistant Action & Branching Bar */}
+                      {!isCurrentlyStreamingMsg && eff.content.length > 0 && (
+                        <div className="flex flex-wrap items-center justify-between gap-2 pt-1 text-neutral-500 dark:text-neutral-400">
+                          <div className="flex flex-wrap items-center gap-1">
+                            {eff.versionCount > 1 && (
+                              <div className="inline-flex items-center gap-1 mr-1.5 px-1.5 py-0.5 rounded border border-neutral-200 dark:border-neutral-800 text-[11px] font-mono tabular-nums">
+                                <button
+                                  type="button"
+                                  disabled={eff.versionIndex === 0}
+                                  onClick={() => handleSwitchVersion(msg.id, eff.versionIndex - 1)}
+                                  className="disabled:opacity-30 cursor-pointer"
+                                  aria-label={isEn ? 'Previous version' : 'Vorherige Variante'}
+                                >
+                                  <ChevronLeft className="w-3 h-3" />
+                                </button>
+                                <span>
+                                  {eff.versionIndex + 1}/{eff.versionCount}
+                                </span>
+                                <button
+                                  type="button"
+                                  disabled={eff.versionIndex >= eff.versionCount - 1}
+                                  onClick={() => handleSwitchVersion(msg.id, eff.versionIndex + 1)}
+                                  className="disabled:opacity-30 cursor-pointer"
+                                  aria-label={isEn ? 'Next version' : 'Nächste Variante'}
+                                >
+                                  <ChevronRight className="w-3 h-3" />
+                                </button>
+                              </div>
+                            )}
+
+                            <button
+                              type="button"
+                              onClick={() => void handleCopy(msg.id, eff.content)}
+                              className="inline-flex items-center gap-1 px-2 py-1 text-xs rounded hover:bg-neutral-100 dark:hover:bg-neutral-900 hover:text-neutral-950 dark:hover:text-white cursor-pointer"
+                            >
+                              {copiedId === msg.id ? (
+                                <Check className="w-3.5 h-3.5 text-emerald-500" />
+                              ) : (
+                                <Copy className="w-3.5 h-3.5" />
+                              )}
+                              <span>{isEn ? 'Copy' : 'Kopieren'}</span>
+                            </button>
+
+                            <button
+                              type="button"
+                              disabled={isStreaming}
+                              onClick={() => void handleRegenerate(idx)}
+                              className="inline-flex items-center gap-1 px-2 py-1 text-xs rounded hover:bg-neutral-100 dark:hover:bg-neutral-900 hover:text-neutral-950 dark:hover:text-white cursor-pointer"
+                            >
+                              <RefreshCw className="w-3.5 h-3.5" />
+                              <span>{isEn ? 'Regenerate' : 'Neu generieren'}</span>
+                            </button>
+
+                            <button
+                              type="button"
+                              onClick={() => handleSpeak(msg.id, eff.content)}
+                              className="inline-flex items-center gap-1 px-2 py-1 text-xs rounded hover:bg-neutral-100 dark:hover:bg-neutral-900 hover:text-neutral-950 dark:hover:text-white cursor-pointer"
+                            >
+                              {speakingId === msg.id ? (
+                                <VolumeX className="w-3.5 h-3.5 text-neutral-900 dark:text-white" />
+                              ) : (
+                                <Volume2 className="w-3.5 h-3.5" />
+                              )}
+                              <span className="hidden sm:inline">
+                                {speakingId === msg.id ? (isEn ? 'Stop' : 'Stopp') : isEn ? 'Read' : 'Vorlesen'}
+                              </span>
+                            </button>
+                          </div>
+
+                          {/* üxz Handover Actions */}
+                          <div className="flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => onSendToEditor(eff.content)}
+                              className="inline-flex items-center gap-1 px-2 py-1 text-xs font-medium rounded border border-neutral-200 dark:border-neutral-800 hover:border-neutral-900 dark:hover:border-neutral-200 text-neutral-700 dark:text-neutral-300 cursor-pointer"
+                            >
+                              <PenLine className="w-3 h-3" />
+                              <span>{isEn ? 'Open in Editor' : 'In Editor'}</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => onSendToTranslate(eff.content)}
+                              className="inline-flex items-center gap-1 px-2 py-1 text-xs font-medium rounded border border-neutral-200 dark:border-neutral-800 hover:border-neutral-900 dark:hover:border-neutral-200 text-neutral-700 dark:text-neutral-300 cursor-pointer"
+                            >
+                              <Languages className="w-3 h-3" />
+                              <span>{isEn ? 'Translate' : 'Übersetzen'}</span>
+                            </button>
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })
+              )}
+              <div ref={messagesEndRef} />
+            </div>
+          </div>
+
+          {/* Bottom Composer */}
+          <div className="px-4 sm:px-6 pb-4 pt-2 border-t border-neutral-200/80 dark:border-neutral-800/80 bg-white dark:bg-[#0B0F17]">
+            <div className="max-w-3xl mx-auto space-y-2">
+              {retryNotice && (
+                <div className="px-3 py-1.5 rounded-md border border-amber-200 dark:border-amber-900/70 bg-amber-50 dark:bg-amber-950/30 text-xs text-amber-900 dark:text-amber-200">
+                  {isEn
+                    ? `Rate limit reached — retrying (${retryNotice.attempt}) in ${retryNotice.waitSeconds}s…`
+                    : `Anfrage-Limit erreicht — neuer Versuch (${retryNotice.attempt}) in ${retryNotice.waitSeconds}s…`}
+                </div>
+              )}
+
+              {chatError && (
+                <div className="px-3 py-2 rounded-md border border-rose-200 dark:border-rose-900/70 bg-rose-50 dark:bg-rose-950/40 text-xs text-rose-800 dark:text-rose-200 flex items-center justify-between gap-2">
+                  <span>{chatError}</span>
+                  <button
+                    type="button"
+                    onClick={() => setChatError(null)}
+                    aria-label={isEn ? 'Dismiss error' : 'Fehler schließen'}
+                    className="p-0.5 text-rose-600 dark:text-rose-300 cursor-pointer"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              )}
+
+              {pendingAttachments.length > 0 && (
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {pendingAttachments.map((att, idx) => (
+                    <span
+                      key={`${att.name}-${idx}`}
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs rounded-md border border-neutral-200 dark:border-neutral-800 bg-neutral-50 dark:bg-neutral-900 text-neutral-700 dark:text-neutral-300"
+                    >
+                      <FileText className="w-3.5 h-3.5" />
+                      <span className="max-w-[180px] truncate">{att.name}</span>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setPendingAttachments((prev) => prev.filter((_, i) => i !== idx))
+                        }
+                        aria-label={isEn ? 'Remove attachment' : 'Anhang entfernen'}
+                        className="text-neutral-400 hover:text-rose-600 cursor-pointer"
+                      >
+                        <X className="w-3 h-3" />
+                      </button>
+                    </span>
+                  ))}
+                </div>
+              )}
+
+              <div className="rounded-xl border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-[#080B10] focus-within:border-neutral-950 dark:focus-within:border-neutral-200 transition-colors p-2.5 space-y-2">
+                <textarea
+                  ref={textareaRef}
+                  rows={1}
+                  value={inputText}
+                  onChange={(e) => setInputText(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' && !e.shiftKey) {
+                      e.preventDefault();
+                      void handleSendMessage();
+                    }
+                  }}
+                  placeholder={
+                    isEn
+                      ? 'Message üxz Chat… (Enter to send, Shift+Enter for newline)'
+                      : 'Nachricht an üxz Chat… (Enter zum Senden, Shift+Enter für Umbruch)'
+                  }
+                  className="w-full px-1.5 py-1 text-sm bg-transparent text-neutral-950 dark:text-white placeholder:text-neutral-400 focus:outline-none resize-none max-h-[200px]"
+                />
+
+                <div className="flex items-center justify-between gap-2 pt-1">
+                  <div className="flex items-center gap-1.5">
+                    <input
+                      ref={fileInputRef}
+                      type="file"
+                      multiple
+                      accept=".txt,.md,.csv,.json,.ts,.tsx,.js,.jsx,.py,.html,.css,.yaml,.yml,.log,.sql,.xml"
+                      onChange={(e) => {
+                        if (e.target.files?.length) {
+                          void handleFilesAdded(e.target.files);
+                          e.target.value = '';
+                        }
+                      }}
+                      className="hidden"
+                    />
+
+                    <button
+                      type="button"
+                      onClick={() => fileInputRef.current?.click()}
+                      title={isEn ? 'Attach text/code files' : 'Text-/Code-Dateien anhängen'}
+                      className="inline-flex items-center gap-1 h-8 px-2.5 rounded-md border border-neutral-200 dark:border-neutral-800 text-xs text-neutral-700 dark:text-neutral-300 hover:border-neutral-900 dark:hover:border-neutral-200 cursor-pointer"
+                    >
+                      <Paperclip className="w-3.5 h-3.5" />
+                      <span className="hidden sm:inline">{isEn ? 'Attach' : 'Datei'}</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={handleToggleWebSearch}
+                      aria-pressed={webSearchEnabled}
+                      className={`inline-flex items-center gap-1.5 h-8 px-2.5 rounded-md border text-xs font-medium transition-colors cursor-pointer ${
+                        webSearchEnabled && status.search?.configured
+                          ? 'border-neutral-950 dark:border-white bg-neutral-950 dark:bg-white text-white dark:text-neutral-950'
+                          : 'border-neutral-200 dark:border-neutral-800 text-neutral-700 dark:text-neutral-300 hover:border-neutral-900 dark:hover:border-neutral-200'
+                      }`}
+                    >
+                      <Globe className="w-3.5 h-3.5" />
+                      <span>
+                        {status.search?.configured
+                          ? isEn
+                            ? `Web Search (${searchDef?.shortName})`
+                            : `Websuche (${searchDef?.shortName})`
+                          : isEn
+                            ? 'Set up Web Search'
+                            : 'Websuche einrichten'}
+                      </span>
+                    </button>
+
+                    {speechSupported && (
+                      <button
+                        type="button"
+                        onClick={handleToggleDictation}
+                        title={isEn ? 'Voice dictation' : 'Spracheingabe'}
+                        className={`inline-flex items-center justify-center h-8 w-8 rounded-md border transition-colors cursor-pointer ${
+                          isDictating
+                            ? 'border-rose-600 bg-rose-600 text-white'
+                            : 'border-neutral-200 dark:border-neutral-800 text-neutral-600 dark:text-neutral-300 hover:border-neutral-900 dark:hover:border-neutral-200'
+                        }`}
+                      >
+                        {isDictating ? <MicOff className="w-3.5 h-3.5" /> : <Mic className="w-3.5 h-3.5" />}
+                      </button>
+                    )}
+                  </div>
+
+                  <div className="flex items-center gap-2">
+                    {inputText.length > 0 && (
+                      <span className="text-[11px] font-mono text-neutral-400 tabular-nums hidden sm:inline">
+                        {inputText.length.toLocaleString(isEn ? 'en-US' : 'de-DE')}
+                      </span>
+                    )}
+
+                    {isStreaming ? (
+                      <button
+                        type="button"
+                        onClick={() => abortRef.current?.abort()}
+                        aria-label={isEn ? 'Stop generating' : 'Stoppen'}
+                        className="h-8 px-3 rounded-md bg-neutral-950 dark:bg-white text-white dark:text-neutral-950 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                      >
+                        <Square className="w-3 h-3 fill-current" />
+                        <span>{isEn ? 'Stop' : 'Stopp'}</span>
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        disabled={!inputText.trim() && pendingAttachments.length === 0}
+                        onClick={() => void handleSendMessage()}
+                        aria-label={isEn ? 'Send message' : 'Senden'}
+                        className="h-8 w-8 rounded-md bg-neutral-950 dark:bg-white text-white dark:text-neutral-950 inline-flex items-center justify-center disabled:opacity-35 disabled:cursor-not-allowed cursor-pointer"
+                      >
+                        <ArrowUp className="w-4 h-4" />
+                      </button>
+                    )}
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}

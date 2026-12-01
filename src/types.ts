@@ -53,6 +53,17 @@ export interface StyleOption {
   label: string;
 }
 
+export type SearchProviderId = 'tavily' | 'brave' | 'serper' | 'exa' | 'searxng';
+
+export interface SearchStatusInfo {
+  configured: boolean;
+  provider: SearchProviderId;
+  configuredProviders: SearchProviderId[];
+  keyPreview: string | null;
+  searxngUrl: string;
+  source: 'session' | 'env' | 'memory' | 'none';
+}
+
 export interface OpenRouterStatus {
   configured: boolean;
   provider: ApiProviderId;
@@ -73,6 +84,7 @@ export interface OpenRouterStatus {
     usage?: number | null;
     isFreeTier?: boolean | null;
   } | null;
+  search?: SearchStatusInfo;
 }
 
 export interface OpenRouterModel {
@@ -247,3 +259,54 @@ export const DEFAULT_STARTER_RULES: WritingRule[] = [
     enabled: false,
   },
 ];
+
+export interface ChatSearchSource {
+  title: string;
+  url: string;
+  snippet: string;
+  publishedDate?: string;
+}
+
+export interface ChatAttachment {
+  id: string;
+  name: string;
+  size: number;
+  content: string;
+}
+
+export interface ChatReplyVersion {
+  content: string;
+  reasoning?: string;
+  sources?: ChatSearchSource[];
+  searchQuery?: string;
+  model?: string;
+  provider?: ApiProviderId;
+  createdAt: string;
+}
+
+export interface ChatMessage {
+  id: string;
+  role: 'user' | 'assistant';
+  content: string;
+  reasoning?: string;
+  sources?: ChatSearchSource[];
+  searchQuery?: string;
+  attachments?: ChatAttachment[];
+  versions?: ChatReplyVersion[];
+  activeVersionIndex?: number;
+  model?: string;
+  provider?: ApiProviderId;
+  createdAt: string;
+}
+
+export interface ChatSession {
+  id: string;
+  title: string;
+  systemPrompt?: string;
+  applyPreferences?: boolean;
+  temperature?: number;
+  messages: ChatMessage[];
+  createdAt: string;
+  updatedAt: string;
+}
+

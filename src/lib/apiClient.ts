@@ -18,16 +18,33 @@ import {
   buildTranslationVerificationPrompts,
   buildVerificationPrompts,
 } from './prompts';
+import {
+  getSearchProviderDefinition,
+  isValidSearchProviderId,
+  normalizeSearxngBaseUrl,
+  sanitizeSearchApiKey,
+  SEARCH_PROVIDERS,
+} from './searchProviders';
+import {
+  idbClearChatSessions,
+  idbDeleteChatSession,
+  idbLoadChatSessions,
+  idbSaveChatSession,
+} from './chatStorage';
 import { DEFAULT_STARTER_RULES, DEFAULT_WORKSPACE_SETTINGS } from '../types';
 import type {
   ApiProviderId,
   ChangeCategory,
   ChangeItem,
+  ChatSearchSource,
+  ChatSession,
   HistoryEntry,
   OpenRouterModel,
   OpenRouterStatus,
   RewriteMode,
   RewriteTask,
+  SearchProviderId,
+  SearchStatusInfo,
   SourceLanguageId,
   TargetLanguageId,
   TranslationTone,
@@ -56,6 +73,12 @@ const STORAGE_KEY_PREFS = 'uxz_writing_preferences';
 const STORAGE_KEY_HISTORY = 'uxz_rewrite_history';
 const STORAGE_KEY_DARK_MODE = 'uxz_dark_mode';
 const STORAGE_KEY_UI_LANG = 'uxz_ui_lang';
+const STORAGE_KEY_SEARCH_PROVIDER = 'uxz_search_provider';
+const STORAGE_KEY_SEARCH_KEYS = 'uxz_search_keys';
+const STORAGE_KEY_SEARXNG_URL = 'uxz_searxng_url';
+
+const MAX_STATIC_HISTORY_ENTRIES = 50;
+const MAX_STATIC_HISTORY_BYTES = 1_500_000;
 
 function isEnglishUi(): boolean {
   return getStoredString(STORAGE_KEY_UI_LANG) === 'en';
@@ -64,19 +87,31 @@ function isEnglishUi(): boolean {
 function getStoredString(key: string): string {
   if (typeof window === 'undefined') return '';
   try {
-    return localStorage.getItem(key) || sessionStorage.getItem(key) || '';
+    const localVal = localStorage.getItem(key);
+    if (localVal !== null) {
+      sessionStorage.removeItem(key);
+      return localVal;
+    }
+    const legacySessionVal = sessionStorage.getItem(key);
+    if (legacySessionVal !== null) {
+      localStorage.setItem(key, legacySessionVal);
+      sessionStorage.removeItem(key);
+      return legacySessionVal;
+    }
+    return '';
   } catch {
     return '';
   }
 }
 
-function setStoredString(key: string, value: string): void {
-  if (typeof window === 'undefined') return;
+function setStoredString(key: string, value: string): boolean {
+  if (typeof window === 'undefined') return false;
   try {
     localStorage.setItem(key, value);
-    sessionStorage.setItem(key, value);
+    sessionStorage.removeItem(key);
+    return true;
   } catch {
-    // ignore
+    return false;
   }
 }
 
@@ -114,6 +149,12 @@ function loadInitialProviderKeys(): Partial<Record<ApiProviderId, string>> {
       if (s) cleaned[k] = s;
     }
   }
+  if (legacyOpenRouter) {
+    removeStoredString(STORAGE_KEY_API_KEY);
+    if (Object.keys(cleaned).length > 0) {
+      setStoredString(STORAGE_KEY_PROVIDER_KEYS, JSON.stringify(cleaned));
+    }
+  }
   return cleaned;
 }
 
@@ -125,6 +166,10 @@ function loadInitialModelsMap(
   const legacy = getStoredString(legacyKey).trim();
   if (legacy && !map.openrouter) {
     map.openrouter = legacy;
+    setStoredString(mapKey, JSON.stringify(map));
+  }
+  if (legacy) {
+    removeStoredString(legacyKey);
   }
   return map;
 }
@@ -140,7 +185,7 @@ function loadInitialPreferences(): WritingPreferences {
   };
   if (typeof window === 'undefined') return fallback;
   try {
-    const raw = localStorage.getItem(STORAGE_KEY_PREFS) || sessionStorage.getItem(STORAGE_KEY_PREFS);
+    const raw = getStoredString(STORAGE_KEY_PREFS);
     if (!raw) return fallback;
     const parsed = JSON.parse(raw);
     return {
@@ -158,13 +203,70 @@ function loadInitialPreferences(): WritingPreferences {
 function loadInitialHistory(): HistoryEntry[] {
   if (typeof window === 'undefined') return [];
   try {
-    const raw = localStorage.getItem(STORAGE_KEY_HISTORY) || sessionStorage.getItem(STORAGE_KEY_HISTORY);
+    const raw = getStoredString(STORAGE_KEY_HISTORY);
     if (!raw) return [];
     const parsed = JSON.parse(raw);
     return Array.isArray(parsed) ? parsed : [];
   } catch {
     return [];
   }
+}
+
+function persistHistorySafely(entries: HistoryEntry[]): HistoryEntry[] {
+  let trimmed = entries.slice(0, MAX_STATIC_HISTORY_ENTRIES);
+  if (typeof window === 'undefined') return trimmed;
+
+  while (trimmed.length > 0) {
+    const serialized = JSON.stringify(trimmed);
+    if (serialized.length <= MAX_STATIC_HISTORY_BYTES && setStoredString(STORAGE_KEY_HISTORY, serialized)) {
+      return trimmed;
+    }
+    if (trimmed.length === 1) {
+      // Strip detailed change hunks from single oversized entry before retrying
+      const slimmed: HistoryEntry = { ...trimmed[0], changes: [] };
+      const slimSerialized = JSON.stringify([slimmed]);
+      if (setStoredString(STORAGE_KEY_HISTORY, slimSerialized)) {
+        return [slimmed];
+      }
+      removeStoredString(STORAGE_KEY_HISTORY);
+      return trimmed;
+    }
+    trimmed = trimmed.slice(0, trimmed.length - 1);
+  }
+  removeStoredString(STORAGE_KEY_HISTORY);
+  return [];
+}
+
+function loadInitialSearchKeys(): Partial<Record<SearchProviderId, string>> {
+  const map = getStoredJsonMap<Partial<Record<SearchProviderId, string>>>(STORAGE_KEY_SEARCH_KEYS);
+  const cleaned: Partial<Record<SearchProviderId, string>> = {};
+  for (const [k, v] of Object.entries(map)) {
+    if (isValidSearchProviderId(k) && typeof v === 'string') {
+      const s = sanitizeSearchApiKey(v);
+      if (s) cleaned[k] = s;
+    }
+  }
+  return cleaned;
+}
+
+function purgeSensitiveBrowserStorage(): void {
+  [
+    STORAGE_KEY_API_KEY,
+    STORAGE_KEY_PROVIDER,
+    STORAGE_KEY_PROVIDER_KEYS,
+    STORAGE_KEY_MODELS_BY_PROVIDER,
+    STORAGE_KEY_SECONDARY_BY_PROVIDER,
+    STORAGE_KEY_BASE_URLS_BY_PROVIDER,
+    STORAGE_KEY_MODEL,
+    STORAGE_KEY_SECONDARY_MODEL,
+    STORAGE_KEY_DUAL,
+    STORAGE_KEY_ZDR,
+    STORAGE_KEY_PREFS,
+    STORAGE_KEY_HISTORY,
+    STORAGE_KEY_SEARCH_PROVIDER,
+    STORAGE_KEY_SEARCH_KEYS,
+    STORAGE_KEY_SEARXNG_URL,
+  ].forEach(removeStoredString);
 }
 
 let backendAvailable: boolean | null = null;
@@ -189,6 +291,12 @@ let memoryPaidUnlocked = false;
 let memoryPaidPasswordHash = '';
 let memoryHistory: HistoryEntry[] = loadInitialHistory();
 let memoryPreferences: WritingPreferences = loadInitialPreferences();
+const initialSearchProviderRaw = getStoredString(STORAGE_KEY_SEARCH_PROVIDER);
+let memorySearchProvider: SearchProviderId = isValidSearchProviderId(initialSearchProviderRaw)
+  ? initialSearchProviderRaw
+  : 'tavily';
+let memorySearchKeys: Partial<Record<SearchProviderId, string>> = loadInitialSearchKeys();
+let memorySearxngUrl: string = normalizeSearxngBaseUrl(getStoredString(STORAGE_KEY_SEARXNG_URL));
 const cachedStaticModelsByProvider = new Map<string, { fetchedAt: number; models: OpenRouterModel[] }>();
 
 function getActiveApiKey(providerId: ApiProviderId = memoryProvider): string {
@@ -214,18 +322,46 @@ function getActiveSecondaryForProvider(providerId: ApiProviderId = memoryProvide
 }
 
 function persistProviderMaps() {
-  setStoredString(STORAGE_KEY_PROVIDER, memoryProvider);
-  setStoredString(STORAGE_KEY_PROVIDER_KEYS, JSON.stringify(memoryProviderKeys));
-  setStoredString(STORAGE_KEY_MODELS_BY_PROVIDER, JSON.stringify(memoryModelsByProvider));
-  setStoredString(STORAGE_KEY_SECONDARY_BY_PROVIDER, JSON.stringify(memorySecondaryByProvider));
-  setStoredString(STORAGE_KEY_BASE_URLS_BY_PROVIDER, JSON.stringify(memoryBaseUrlsByProvider));
-  if (memoryProviderKeys.openrouter) {
-    setStoredString(STORAGE_KEY_API_KEY, memoryProviderKeys.openrouter);
-  } else {
-    removeStoredString(STORAGE_KEY_API_KEY);
+  if (backendAvailable === true) {
+    purgeSensitiveBrowserStorage();
+    return;
   }
-  setStoredString(STORAGE_KEY_MODEL, getActiveModelForProvider('openrouter'));
-  setStoredString(STORAGE_KEY_SECONDARY_MODEL, getActiveSecondaryForProvider('openrouter'));
+  setStoredString(STORAGE_KEY_PROVIDER, memoryProvider);
+  if (Object.keys(memoryProviderKeys).length > 0) {
+    setStoredString(STORAGE_KEY_PROVIDER_KEYS, JSON.stringify(memoryProviderKeys));
+  } else {
+    removeStoredString(STORAGE_KEY_PROVIDER_KEYS);
+  }
+  if (Object.keys(memoryModelsByProvider).length > 0) {
+    setStoredString(STORAGE_KEY_MODELS_BY_PROVIDER, JSON.stringify(memoryModelsByProvider));
+  } else {
+    removeStoredString(STORAGE_KEY_MODELS_BY_PROVIDER);
+  }
+  if (Object.keys(memorySecondaryByProvider).length > 0) {
+    setStoredString(STORAGE_KEY_SECONDARY_BY_PROVIDER, JSON.stringify(memorySecondaryByProvider));
+  } else {
+    removeStoredString(STORAGE_KEY_SECONDARY_BY_PROVIDER);
+  }
+  if (Object.keys(memoryBaseUrlsByProvider).length > 0) {
+    setStoredString(STORAGE_KEY_BASE_URLS_BY_PROVIDER, JSON.stringify(memoryBaseUrlsByProvider));
+  } else {
+    removeStoredString(STORAGE_KEY_BASE_URLS_BY_PROVIDER);
+  }
+  removeStoredString(STORAGE_KEY_API_KEY);
+  removeStoredString(STORAGE_KEY_MODEL);
+  removeStoredString(STORAGE_KEY_SECONDARY_MODEL);
+
+  setStoredString(STORAGE_KEY_SEARCH_PROVIDER, memorySearchProvider);
+  if (Object.keys(memorySearchKeys).length > 0) {
+    setStoredString(STORAGE_KEY_SEARCH_KEYS, JSON.stringify(memorySearchKeys));
+  } else {
+    removeStoredString(STORAGE_KEY_SEARCH_KEYS);
+  }
+  if (memorySearxngUrl) {
+    setStoredString(STORAGE_KEY_SEARXNG_URL, memorySearxngUrl);
+  } else {
+    removeStoredString(STORAGE_KEY_SEARXNG_URL);
+  }
 }
 
 function getBackendFallbackHeaders(providerOverride?: ApiProviderId): Record<string, string> {
@@ -234,6 +370,7 @@ function getBackendFallbackHeaders(providerOverride?: ApiProviderId): Record<str
   const baseUrl = getActiveBaseUrl(p);
   const headers: Record<string, string> = {
     'X-Provider-Id': p,
+    'X-Search-Provider': memorySearchProvider,
   };
   if (key) {
     headers['X-Provider-Key'] = key;
@@ -243,6 +380,13 @@ function getBackendFallbackHeaders(providerOverride?: ApiProviderId): Record<str
   }
   if (p === 'custom' || p === 'requesty') {
     headers['X-Custom-Base-Url'] = baseUrl;
+  }
+  const activeSearchKey = memorySearchKeys[memorySearchProvider];
+  if (activeSearchKey) {
+    headers['X-Search-Key'] = activeSearchKey;
+  }
+  if (memorySearxngUrl) {
+    headers['X-Searxng-Url'] = memorySearxngUrl;
   }
   return headers;
 }
@@ -307,6 +451,7 @@ async function detectBackend(): Promise<boolean> {
     const ct = res.headers.get('content-type') || '';
     if (res.ok && ct.includes('application/json')) {
       backendAvailable = true;
+      purgeSensitiveBrowserStorage();
       return true;
     }
   } catch {
@@ -326,6 +471,32 @@ function getConfiguredProvidersStatic(): ApiProviderId[] {
     }
   }
   return list;
+}
+
+function getConfiguredSearchProvidersStatic(): SearchProviderId[] {
+  const list: SearchProviderId[] = [];
+  for (const def of SEARCH_PROVIDERS) {
+    if (def.id === 'searxng') {
+      if (memorySearxngUrl) list.push('searxng');
+    } else if (memorySearchKeys[def.id]) {
+      list.push(def.id);
+    }
+  }
+  return list;
+}
+
+function getStaticSearchStatus(): SearchStatusInfo {
+  const activeKey = memorySearchKeys[memorySearchProvider] || '';
+  const configured =
+    memorySearchProvider === 'searxng' ? Boolean(memorySearxngUrl) : Boolean(activeKey);
+  return {
+    provider: memorySearchProvider,
+    configured,
+    configuredProviders: getConfiguredSearchProvidersStatic(),
+    source: configured ? 'memory' : 'none',
+    keyPreview: activeKey ? maskApiKey(activeKey) : null,
+    searxngUrl: memorySearxngUrl,
+  };
 }
 
 function getStaticStatus(): OpenRouterStatus {
@@ -351,6 +522,7 @@ function getStaticStatus(): OpenRouterStatus {
     paidModelsUnlocked: memoryPaidUnlocked,
     paidModelsPasswordConfigured: Boolean(BUILD_PAID_PASSWORD_HASH || memoryPaidPasswordHash),
     keyInfo: memoryProvider === 'openrouter' && activeKey ? memoryKeyInfo : null,
+    search: getStaticSearchStatus(),
   };
 }
 
@@ -715,7 +887,7 @@ export async function saveOpenRouterConfig(params: {
       }
       if (data.model) memoryModelsByProvider[targetProvider] = data.model;
       if (data.secondaryModel) memorySecondaryByProvider[targetProvider] = data.secondaryModel;
-      persistProviderMaps();
+      purgeSensitiveBrowserStorage();
       return { ok: true, status: { ...(data as OpenRouterStatus), backendAvailable: true } };
     } catch {
       return { ok: false, error: 'Netzwerkfehler beim Speichern der API-Konfiguration.' };
@@ -829,6 +1001,352 @@ export async function removeOpenRouterKey(providerId?: ApiProviderId): Promise<
   }
 
   return { ok: true, status: getStaticStatus() };
+}
+
+export async function saveSearchConfig(params: {
+  searchProvider: SearchProviderId;
+  searchApiKey?: string;
+  searxngUrl?: string;
+}): Promise<{ ok: true; status: OpenRouterStatus } | { ok: false; error: string }> {
+  const target = params.searchProvider;
+  const cleanKey =
+    typeof params.searchApiKey === 'string' && params.searchApiKey.trim().length > 0
+      ? sanitizeSearchApiKey(params.searchApiKey)
+      : undefined;
+  const cleanUrl =
+    typeof params.searxngUrl === 'string' && params.searxngUrl.trim().length > 0
+      ? normalizeSearxngBaseUrl(params.searxngUrl)
+      : undefined;
+
+  const hasBackend = await detectBackend();
+  if (hasBackend) {
+    try {
+      const res = await fetch('./api/openrouter/config', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...getBackendFallbackHeaders(),
+        },
+        body: JSON.stringify({
+          searchProvider: target,
+          searchApiKey: cleanKey,
+          searxngUrl: cleanUrl,
+        }),
+      });
+      const data = (await res.json()) as OpenRouterStatus & { error?: string };
+      if (!res.ok) {
+        return { ok: false, error: data.error || 'Websuche-Konfiguration fehlgeschlagen.' };
+      }
+      memorySearchProvider = target;
+      if (cleanKey) memorySearchKeys[target] = cleanKey;
+      if (cleanUrl) memorySearxngUrl = cleanUrl;
+      purgeSensitiveBrowserStorage();
+      return { ok: true, status: { ...(data as OpenRouterStatus), backendAvailable: true } };
+    } catch {
+      return { ok: false, error: 'Netzwerkfehler beim Speichern der Websuche-Konfiguration.' };
+    }
+  }
+
+  // Static BYOK mode
+  if (target === 'searxng') {
+    const candidateUrl = cleanUrl || memorySearxngUrl;
+    if (!candidateUrl) {
+      return {
+        ok: false,
+        error: isEnglishUi() ? 'Please enter a valid SearXNG base URL.' : 'Bitte gib eine gültige SearXNG-URL ein.',
+      };
+    }
+    try {
+      const checkRes = await fetch(`${candidateUrl}/search?q=test&format=json`, {
+        headers: cleanKey ? { Authorization: `Bearer ${cleanKey}` } : undefined,
+      });
+      if (!checkRes.ok) {
+        return { ok: false, error: `SearXNG HTTP ${checkRes.status}` };
+      }
+    } catch (err) {
+      return {
+        ok: false,
+        error: isEnglishUi()
+          ? `Could not connect directly from browser (check CORS settings on your SearXNG instance): ${err instanceof Error ? err.message : 'Network error'}`
+          : `Direktverbindung vom Browser fehlgeschlagen (prüfe CORS auf deiner SearXNG-Instanz): ${err instanceof Error ? err.message : 'Netzwerkfehler'}`,
+      };
+    }
+    memorySearxngUrl = candidateUrl;
+    if (cleanKey) memorySearchKeys.searxng = cleanKey;
+  } else if (cleanKey) {
+    const def = getSearchProviderDefinition(target);
+    try {
+      await executeWebSearchStatic({ provider: target, apiKey: cleanKey, searxngUrl: memorySearxngUrl, query: 'test', maxResults: 1 });
+      memorySearchKeys[target] = cleanKey;
+    } catch (err) {
+      return {
+        ok: false,
+        error: err instanceof Error ? err.message : `${def.name} check failed.`,
+      };
+    }
+  }
+
+  memorySearchProvider = target;
+  persistProviderMaps();
+  return { ok: true, status: getStaticStatus() };
+}
+
+export async function removeSearchKey(
+  providerId: SearchProviderId
+): Promise<{ ok: true; status: OpenRouterStatus } | { ok: false; error: string }> {
+  delete memorySearchKeys[providerId];
+  if (providerId === 'searxng') {
+    memorySearxngUrl = '';
+  }
+  persistProviderMaps();
+
+  const hasBackend = await detectBackend();
+  if (hasBackend) {
+    try {
+      const res = await fetch('./api/openrouter/config', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...getBackendFallbackHeaders(),
+        },
+        body: JSON.stringify({
+          searchProvider: memorySearchProvider,
+          removeSearchProvider: providerId,
+        }),
+      });
+      const data = (await res.json()) as OpenRouterStatus & { error?: string };
+      if (!res.ok) {
+        return { ok: false, error: data.error || 'Such-Schlüssel konnte nicht entfernt werden.' };
+      }
+      return { ok: true, status: { ...(data as OpenRouterStatus), backendAvailable: true } };
+    } catch {
+      return { ok: false, error: 'Netzwerkfehler beim Entfernen des Such-Schlüssels.' };
+    }
+  }
+
+  return { ok: true, status: getStaticStatus() };
+}
+
+async function executeWebSearchStatic(params: {
+  provider: SearchProviderId;
+  apiKey: string;
+  searxngUrl: string;
+  query: string;
+  maxResults?: number;
+  signal?: AbortSignal;
+}): Promise<ChatSearchSource[]> {
+  const maxResults = Math.min(8, Math.max(1, params.maxResults || 5));
+  const query = params.query.trim().slice(0, 600);
+  if (!query) return [];
+  const def = getSearchProviderDefinition(params.provider);
+
+  try {
+    if (params.provider === 'tavily') {
+      const res = await fetch('https://api.tavily.com/search', {
+        method: 'POST',
+        signal: params.signal,
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          api_key: params.apiKey,
+          query,
+          max_results: maxResults,
+          search_depth: 'basic',
+        }),
+      });
+      if (!res.ok) throw new Error(`Tavily HTTP ${res.status}`);
+      const json = (await res.json()) as {
+        results?: Array<{ title?: string; url?: string; content?: string; score?: number }>;
+      };
+      return (json.results || [])
+        .filter((r) => typeof r.url === 'string' && /^https?:\/\//i.test(r.url))
+        .slice(0, maxResults)
+        .map((r) => ({
+          title: (r.title || r.url || '').slice(0, 200),
+          url: r.url!,
+          snippet: (r.content || '').replace(/\s+/g, ' ').trim().slice(0, 500),
+          score: typeof r.score === 'number' ? r.score : undefined,
+        }));
+    }
+
+    if (params.provider === 'exa') {
+      const res = await fetch('https://api.exa.ai/search', {
+        method: 'POST',
+        signal: params.signal,
+        headers: { 'Content-Type': 'application/json', 'x-api-key': params.apiKey },
+        body: JSON.stringify({ query, numResults: maxResults, contents: { text: { maxCharacters: 450 } } }),
+      });
+      if (!res.ok) throw new Error(`Exa HTTP ${res.status}`);
+      const json = (await res.json()) as {
+        results?: Array<{ title?: string; url?: string; text?: string; score?: number }>;
+      };
+      return (json.results || [])
+        .filter((r) => typeof r.url === 'string' && /^https?:\/\//i.test(r.url))
+        .slice(0, maxResults)
+        .map((r) => ({
+          title: (r.title || r.url || '').slice(0, 200),
+          url: r.url!,
+          snippet: (r.text || '').replace(/\s+/g, ' ').trim().slice(0, 500),
+          score: typeof r.score === 'number' ? r.score : undefined,
+        }));
+    }
+
+    if (params.provider === 'brave') {
+      const url = new URL('https://api.search.brave.com/res/v1/web/search');
+      url.searchParams.set('q', query);
+      url.searchParams.set('count', String(maxResults));
+      const res = await fetch(url.toString(), {
+        signal: params.signal,
+        headers: { Accept: 'application/json', 'X-Subscription-Token': params.apiKey },
+      });
+      if (!res.ok) throw new Error(`Brave Search HTTP ${res.status}`);
+      const json = (await res.json()) as {
+        web?: { results?: Array<{ title?: string; url?: string; description?: string }> };
+      };
+      return (json.web?.results || [])
+        .filter((r) => typeof r.url === 'string' && /^https?:\/\//i.test(r.url))
+        .slice(0, maxResults)
+        .map((r) => ({
+          title: (r.title || r.url || '').slice(0, 200),
+          url: r.url!,
+          snippet: (r.description || '').replace(/\s+/g, ' ').trim().slice(0, 500),
+        }));
+    }
+
+    if (params.provider === 'serper') {
+      const res = await fetch('https://google.serper.dev/search', {
+        method: 'POST',
+        signal: params.signal,
+        headers: { 'Content-Type': 'application/json', 'X-API-KEY': params.apiKey },
+        body: JSON.stringify({ q: query, num: maxResults }),
+      });
+      if (!res.ok) throw new Error(`Serper HTTP ${res.status}`);
+      const json = (await res.json()) as {
+        organic?: Array<{ title?: string; link?: string; snippet?: string }>;
+      };
+      return (json.organic || [])
+        .filter((r) => typeof r.link === 'string' && /^https?:\/\//i.test(r.link))
+        .slice(0, maxResults)
+        .map((r) => ({
+          title: (r.title || r.link || '').slice(0, 200),
+          url: r.link!,
+          snippet: (r.snippet || '').replace(/\s+/g, ' ').trim().slice(0, 500),
+        }));
+    }
+
+    // SearXNG
+    const searxUrl = new URL(`${params.searxngUrl}/search`);
+    searxUrl.searchParams.set('q', query);
+    searxUrl.searchParams.set('format', 'json');
+    const res = await fetch(searxUrl.toString(), {
+      signal: params.signal,
+      headers: params.apiKey
+        ? { Accept: 'application/json', Authorization: `Bearer ${params.apiKey}` }
+        : { Accept: 'application/json' },
+    });
+    if (!res.ok) throw new Error(`SearXNG HTTP ${res.status}`);
+    const json = (await res.json()) as {
+      results?: Array<{ title?: string; url?: string; content?: string; score?: number }>;
+    };
+    return (json.results || [])
+      .filter((r) => typeof r.url === 'string' && /^https?:\/\//i.test(r.url))
+      .slice(0, maxResults)
+      .map((r) => ({
+        title: (r.title || r.url || '').slice(0, 200),
+        url: r.url!,
+        snippet: (r.content || '').replace(/\s+/g, ' ').trim().slice(0, 500),
+        score: typeof r.score === 'number' ? r.score : undefined,
+      }));
+  } catch (err) {
+    if (err instanceof TypeError) {
+      throw new Error(
+        isEnglishUi()
+          ? `${def.name} blocked direct browser CORS access. Use Tavily / Exa / CORS-enabled SearXNG in static mode, or run the Node server.`
+          : `${def.name} blockiert direkte Browser-CORS-Anfragen. Im statischen Modus funktionieren Tavily, Exa oder CORS-aktiviertes SearXNG direkt — ansonsten Node-Server starten.`
+      );
+    }
+    throw err;
+  }
+}
+
+export async function executeWebSearch(
+  query: string,
+  maxResults = 5,
+  signal?: AbortSignal
+): Promise<
+  | { ok: true; provider: SearchProviderId; sources: ChatSearchSource[] }
+  | { ok: false; error: string; notConfigured?: boolean }
+> {
+  const cleanQuery = query.trim();
+  if (!cleanQuery) return { ok: false, error: 'Leere Suchanfrage.' };
+
+  const hasBackend = await detectBackend();
+  if (hasBackend) {
+    try {
+      const res = await fetch('./api/search', {
+        method: 'POST',
+        signal,
+        headers: {
+          'Content-Type': 'application/json',
+          ...getBackendFallbackHeaders(),
+        },
+        body: JSON.stringify({ query: cleanQuery, maxResults }),
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        provider?: SearchProviderId;
+        sources?: ChatSearchSource[];
+        error?: string;
+        code?: string;
+      };
+      if (!res.ok) {
+        return {
+          ok: false,
+          error: data.error || `Websuche fehlgeschlagen (HTTP ${res.status}).`,
+          notConfigured: res.status === 401 || data.code === 'SEARCH_NOT_CONFIGURED',
+        };
+      }
+      return {
+        ok: true,
+        provider: data.provider || memorySearchProvider,
+        sources: data.sources ?? [],
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        error: err instanceof Error ? err.message : 'Netzwerkfehler bei der Websuche.',
+      };
+    }
+  }
+
+  const activeKey = memorySearchKeys[memorySearchProvider] || '';
+  if (
+    (memorySearchProvider === 'searxng' && !memorySearxngUrl) ||
+    (memorySearchProvider !== 'searxng' && !activeKey)
+  ) {
+    return {
+      ok: false,
+      notConfigured: true,
+      error: isEnglishUi()
+        ? 'No Web Search API configured yet.'
+        : 'Noch keine Websuche-API konfiguriert.',
+    };
+  }
+
+  try {
+    const sources = await executeWebSearchStatic({
+      provider: memorySearchProvider,
+      apiKey: activeKey,
+      searxngUrl: memorySearxngUrl,
+      query: cleanQuery,
+      maxResults,
+      signal,
+    });
+    return { ok: true, provider: memorySearchProvider, sources };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : 'Websuche fehlgeschlagen.',
+    };
+  }
 }
 
 export async function fetchOpenRouterModels(
@@ -1483,6 +2001,504 @@ export async function streamRewriteRequest(params: {
   return { ok: false, error: 'Anfrage-Limit überschritten. Bitte kurz warten.', isRateLimit: true };
 }
 
+export async function streamChatRequest(params: {
+  messages: Array<{ role: 'user' | 'assistant'; content: string }>;
+  systemPrompt?: string;
+  applyPreferences?: boolean;
+  temperature?: number;
+  model: string;
+  preferences?: WritingPreferences;
+  signal: AbortSignal;
+  onDelta: (accumulatedText: string) => void;
+  onReasoningDelta?: (accumulatedReasoning: string) => void;
+  onRetryNotice?: (info: { attempt: number; waitSeconds: number } | null) => void;
+}): Promise<
+  { ok: true; text: string; reasoning: string } | { ok: false; error: string; isRateLimit?: boolean }
+> {
+  const hasBackend = await detectBackend();
+  const activeSettings = params.preferences?.settings ?? memoryPreferences.settings;
+  const MAX_RETRIES = Math.min(4, Math.max(0, activeSettings?.rateLimitRetries ?? 2));
+  const activeProvider = memoryProvider;
+  const def = getProviderDefinition(activeProvider);
+
+  if (hasBackend) {
+    for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
+      await paceOpenRouterCall(params.signal);
+      const res = await fetch('./api/chat', {
+        method: 'POST',
+        signal: params.signal,
+        headers: {
+          'Content-Type': 'application/json',
+          ...getBackendFallbackHeaders(activeProvider),
+        },
+        body: JSON.stringify({
+          provider: activeProvider,
+          messages: params.messages,
+          systemPrompt: params.systemPrompt,
+          applyPreferences: params.applyPreferences ?? true,
+          temperature: params.temperature ?? 0.6,
+          model: params.model,
+          preferences: params.preferences,
+        }),
+      });
+
+      if (!res.ok) {
+        const errJson = (await res.json().catch(() => null)) as { error?: string } | null;
+        const rawErr = errJson?.error || `Chat-Anfrage fehlgeschlagen (HTTP ${res.status}).`;
+        const isRl = isRateLimitErrorPayload(res.status, rawErr);
+        if (isRl) {
+          rateLimitCooldownUntilMs = Date.now() + 25000;
+          if (attempt < MAX_RETRIES) {
+            const waitMs = parseRetryAfterMs(res.headers, rawErr, attempt);
+            params.onRetryNotice?.({ attempt: attempt + 1, waitSeconds: Math.ceil(waitMs / 1000) });
+            await abortableSleep(waitMs, params.signal);
+            params.onRetryNotice?.(null);
+            continue;
+          }
+          return { ok: false, error: formatFriendlyRateLimitMessage(rawErr, activeProvider), isRateLimit: true };
+        }
+        return { ok: false, error: rawErr };
+      }
+      if (!res.body) {
+        return { ok: false, error: 'Keine Antwort vom Server erhalten.' };
+      }
+
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder('utf-8');
+      const deltaBatcher = createDeltaBatcher(params.onDelta, params.signal);
+      const reasoningBatcher = params.onReasoningDelta
+        ? createDeltaBatcher(params.onReasoningDelta, params.signal)
+        : null;
+      let buffer = '';
+      let accumulated = '';
+      let accumulatedReasoning = '';
+      let streamRateLimitError: string | null = null;
+
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          const frames = buffer.split('\n\n');
+          buffer = frames.pop() ?? '';
+
+          let chunkUpdated = false;
+          let reasoningUpdated = false;
+          for (const frame of frames) {
+            const line = frame.trim();
+            if (!line.startsWith('data:')) continue;
+            const raw = line.slice(5).trim();
+            if (!raw) continue;
+            try {
+              const parsed = JSON.parse(raw) as {
+                delta?: string;
+                reasoningDelta?: string;
+                error?: string;
+              };
+              if (parsed.error) {
+                deltaBatcher.cancel();
+                reasoningBatcher?.cancel();
+                if (!accumulated && !accumulatedReasoning && isRateLimitErrorPayload(0, parsed.error)) {
+                  streamRateLimitError = parsed.error;
+                  break;
+                }
+                return {
+                  ok: false,
+                  error: isRateLimitErrorPayload(0, parsed.error)
+                    ? formatFriendlyRateLimitMessage(parsed.error, activeProvider)
+                    : parsed.error,
+                  isRateLimit: isRateLimitErrorPayload(0, parsed.error),
+                };
+              }
+              if (typeof parsed.reasoningDelta === 'string' && parsed.reasoningDelta.length > 0) {
+                accumulatedReasoning += parsed.reasoningDelta;
+                reasoningUpdated = true;
+              }
+              if (typeof parsed.delta === 'string' && parsed.delta.length > 0) {
+                accumulated += parsed.delta;
+                chunkUpdated = true;
+              }
+            } catch {
+              // Ignore malformed SSE frames
+            }
+          }
+          if (reasoningUpdated) {
+            reasoningBatcher?.push(accumulatedReasoning);
+          }
+          if (chunkUpdated) {
+            deltaBatcher.push(accumulated);
+          }
+          if (streamRateLimitError) break;
+        }
+      } catch (err) {
+        deltaBatcher.cancel();
+        reasoningBatcher?.cancel();
+        throw err;
+      }
+
+      if (streamRateLimitError) {
+        deltaBatcher.cancel();
+        reasoningBatcher?.cancel();
+        rateLimitCooldownUntilMs = Date.now() + 25000;
+        if (attempt < MAX_RETRIES) {
+          const waitMs = parseRetryAfterMs(res.headers, streamRateLimitError, attempt);
+          params.onRetryNotice?.({ attempt: attempt + 1, waitSeconds: Math.ceil(waitMs / 1000) });
+          await abortableSleep(waitMs, params.signal);
+          params.onRetryNotice?.(null);
+          continue;
+        }
+        return {
+          ok: false,
+          error: formatFriendlyRateLimitMessage(streamRateLimitError, activeProvider),
+          isRateLimit: true,
+        };
+      }
+
+      reasoningBatcher?.finish(accumulatedReasoning);
+      deltaBatcher.finish(accumulated);
+      return { ok: true, text: accumulated, reasoning: accumulatedReasoning };
+    }
+  }
+
+  // Static direct browser streaming with Deep Thinking support
+  const activeKey = getActiveApiKey(activeProvider);
+  if (!activeKey && !def.optionalKey) {
+    return {
+      ok: false,
+      error: isEnglishUi()
+        ? `No ${def.name} API key configured.`
+        : `Kein ${def.name} API-Schlüssel hinterlegt.`,
+    };
+  }
+
+  const targetModel = params.model || getActiveModelForProvider(activeProvider);
+  const modelFree = await isStaticModelFree(targetModel, activeProvider);
+  if (shouldEnforceStaticPaidLock(modelFree, activeProvider)) {
+    return {
+      ok: false,
+      error: isEnglishUi()
+        ? 'Paid models are locked. Please enter the password.'
+        : 'Kostenpflichtige Modelle sind gesperrt. Bitte Passwort eingeben.',
+    };
+  }
+
+  const activePreferences = params.preferences ?? memoryPreferences;
+  const systemParts: string[] = [
+    params.systemPrompt?.trim() ||
+      (isEnglishUi()
+        ? 'You are a precise, helpful AI assistant inside üxz Write & Translate. Reply clearly in Markdown and match the user language.'
+        : 'Du bist ein präziser, hilfreicher KI-Assistent in üxz Write & Translate. Antworte klar, strukturiert in Markdown und direkt in der Sprache des Nutzers.'),
+  ];
+  if (params.applyPreferences ?? true) {
+    const customBlock = buildGlossaryAndRulesPromptBlock(activePreferences);
+    if (customBlock) systemParts.push(customBlock);
+  }
+  const systemText = systemParts.join('\n\n');
+  const clampedTemp = Math.min(1.5, Math.max(0, params.temperature ?? 0.6));
+  const baseUrl = getActiveBaseUrl(activeProvider);
+  const isOpenRouter = activeProvider === 'openrouter';
+  let includeTemperature = true;
+
+  for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
+    await paceOpenRouterCall(params.signal);
+
+    let upstream: Response;
+    if (def.protocol === 'anthropic') {
+      upstream = await fetch(`${baseUrl}/messages`, {
+        method: 'POST',
+        signal: params.signal,
+        headers: {
+          'x-api-key': activeKey,
+          'anthropic-version': '2023-06-01',
+          'anthropic-dangerous-direct-browser-access': 'true',
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({
+          model: targetModel,
+          max_tokens: 8192,
+          stream: true,
+          temperature: Math.min(1, clampedTemp),
+          system: systemText,
+          messages: params.messages,
+        }),
+      });
+    } else {
+      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+      if (activeKey) headers['Authorization'] = `Bearer ${activeKey}`;
+      if (isOpenRouter) {
+        headers['HTTP-Referer'] = getReferer();
+        headers['X-Title'] = 'uxz Write & Translate';
+      }
+      const buildBody = () => {
+        const body: Record<string, unknown> = {
+          model: targetModel,
+          stream: true,
+          messages: [{ role: 'system', content: systemText }, ...params.messages],
+        };
+        if (includeTemperature) body.temperature = clampedTemp;
+        if (isOpenRouter) {
+          body.provider = memoryEnforceZdr
+            ? { sort: 'latency', zdr: true, data_collection: 'deny' }
+            : { sort: 'latency' };
+        }
+        return body;
+      };
+      upstream = await fetch(`${baseUrl}/chat/completions`, {
+        method: 'POST',
+        signal: params.signal,
+        headers,
+        body: JSON.stringify(buildBody()),
+      });
+      if (upstream.status === 400) {
+        const preview = await upstream.text().catch(() => '');
+        if (includeTemperature && /temperature/i.test(preview)) {
+          includeTemperature = false;
+          upstream = await fetch(`${baseUrl}/chat/completions`, {
+            method: 'POST',
+            signal: params.signal,
+            headers,
+            body: JSON.stringify(buildBody()),
+          });
+        } else {
+          let message = `${def.name} (HTTP 400)`;
+          try {
+            const parsed = JSON.parse(preview) as { error?: { message?: string } };
+            if (parsed?.error?.message) message = parsed.error.message;
+          } catch {
+            if (preview) message = `${message}: ${preview.slice(0, 240)}`;
+          }
+          return { ok: false, error: message };
+        }
+      }
+    }
+
+    if (!upstream.ok || !upstream.body) {
+      const errBody = await upstream.text().catch(() => '');
+      let message = `${def.name} (HTTP ${upstream.status})`;
+      try {
+        const parsed = JSON.parse(errBody) as { error?: { message?: string } };
+        if (parsed?.error?.message) message = parsed.error.message;
+      } catch {
+        if (errBody) message = `${message}: ${errBody.slice(0, 240)}`;
+      }
+      const isRl =
+        isRateLimitErrorPayload(upstream.status, message) ||
+        upstream.status === 503 ||
+        upstream.status === 529;
+      if (isRl && attempt < MAX_RETRIES) {
+        const waitMs = parseRetryAfterMs(upstream.headers, message, attempt);
+        params.onRetryNotice?.({ attempt: attempt + 1, waitSeconds: Math.ceil(waitMs / 1000) });
+        await abortableSleep(waitMs, params.signal);
+        params.onRetryNotice?.(null);
+        continue;
+      }
+      return {
+        ok: false,
+        error: isRl ? formatFriendlyRateLimitMessage(message, activeProvider) : message,
+        isRateLimit: isRl,
+      };
+    }
+
+    const reader = upstream.body.getReader();
+    const decoder = new TextDecoder('utf-8');
+    const deltaBatcher = createDeltaBatcher(params.onDelta, params.signal);
+    const reasoningBatcher = params.onReasoningDelta
+      ? createDeltaBatcher(params.onReasoningDelta, params.signal)
+      : null;
+    let buffer = '';
+    let accumulated = '';
+    let accumulatedReasoning = '';
+    let insideThinkTag = false;
+    let tagCarry = '';
+    let streamRateLimitError: string | null = null;
+
+    const pushContentSplit = (chunk: string): { contentUpdated: boolean; reasoningUpdated: boolean } => {
+      let contentUpdated = false;
+      let reasoningUpdated = false;
+      let text = tagCarry + chunk;
+      tagCarry = '';
+      while (text.length > 0) {
+        if (!insideThinkTag) {
+          const openIdx = text.indexOf('<think>');
+          if (openIdx !== -1) {
+            const before = text.slice(0, openIdx);
+            if (before) {
+              accumulated += before;
+              contentUpdated = true;
+            }
+            insideThinkTag = true;
+            text = text.slice(openIdx + 7);
+            continue;
+          }
+          const partialOpen = text.lastIndexOf('<');
+          if (partialOpen !== -1 && '<think>'.startsWith(text.slice(partialOpen))) {
+            const safe = text.slice(0, partialOpen);
+            if (safe) {
+              accumulated += safe;
+              contentUpdated = true;
+            }
+            tagCarry = text.slice(partialOpen);
+            break;
+          }
+          accumulated += text;
+          contentUpdated = true;
+          break;
+        } else {
+          const closeIdx = text.indexOf('</think>');
+          if (closeIdx !== -1) {
+            const inner = text.slice(0, closeIdx);
+            if (inner) {
+              accumulatedReasoning += inner;
+              reasoningUpdated = true;
+            }
+            insideThinkTag = false;
+            text = text.slice(closeIdx + 8);
+            continue;
+          }
+          const partialClose = text.lastIndexOf('<');
+          if (partialClose !== -1 && '</think>'.startsWith(text.slice(partialClose))) {
+            const safe = text.slice(0, partialClose);
+            if (safe) {
+              accumulatedReasoning += safe;
+              reasoningUpdated = true;
+            }
+            tagCarry = text.slice(partialClose);
+            break;
+          }
+          accumulatedReasoning += text;
+          reasoningUpdated = true;
+          break;
+        }
+      }
+      return { contentUpdated, reasoningUpdated };
+    };
+
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        const lines = buffer.split('\n');
+        buffer = lines.pop() ?? '';
+
+        let chunkUpdated = false;
+        let reasoningUpdated = false;
+        for (const rawLine of lines) {
+          const line = rawLine.trim();
+          if (!line || !line.startsWith('data:')) continue;
+          const payload = line.slice(5).trim();
+          if (payload === '[DONE]') continue;
+          try {
+            if (def.protocol === 'anthropic') {
+              const parsed = JSON.parse(payload) as {
+                type?: string;
+                delta?: { type?: string; text?: string; thinking?: string };
+                error?: { message?: string };
+              };
+              if (parsed.type === 'error' || parsed.error?.message) {
+                deltaBatcher.cancel();
+                reasoningBatcher?.cancel();
+                const msg = parsed.error?.message || 'Anthropic Stream Error';
+                const isRl = isRateLimitErrorPayload(0, msg);
+                if (!accumulated && !accumulatedReasoning && isRl) {
+                  streamRateLimitError = msg;
+                  break;
+                }
+                return {
+                  ok: false,
+                  error: isRl ? formatFriendlyRateLimitMessage(msg, activeProvider) : msg,
+                  isRateLimit: isRl,
+                };
+              }
+              if (parsed.type === 'content_block_delta' && parsed.delta) {
+                if (parsed.delta.type === 'thinking_delta' && parsed.delta.thinking) {
+                  accumulatedReasoning += parsed.delta.thinking;
+                  reasoningUpdated = true;
+                } else if (parsed.delta.type === 'text_delta' && parsed.delta.text) {
+                  const resSplit = pushContentSplit(parsed.delta.text);
+                  if (resSplit.contentUpdated) chunkUpdated = true;
+                  if (resSplit.reasoningUpdated) reasoningUpdated = true;
+                }
+              }
+            } else {
+              const parsed = JSON.parse(payload) as {
+                choices?: Array<{
+                  delta?: { content?: string; reasoning_content?: string; reasoning?: string };
+                }>;
+                error?: { message?: string };
+              };
+              if (parsed.error?.message) {
+                deltaBatcher.cancel();
+                reasoningBatcher?.cancel();
+                const isRl = isRateLimitErrorPayload(0, parsed.error.message);
+                if (!accumulated && !accumulatedReasoning && isRl) {
+                  streamRateLimitError = parsed.error.message;
+                  break;
+                }
+                return {
+                  ok: false,
+                  error: isRl ? formatFriendlyRateLimitMessage(parsed.error.message, activeProvider) : parsed.error.message,
+                  isRateLimit: isRl,
+                };
+              }
+              const d = parsed.choices?.[0]?.delta;
+              const r = d?.reasoning_content ?? d?.reasoning;
+              if (typeof r === 'string' && r.length > 0) {
+                accumulatedReasoning += r;
+                reasoningUpdated = true;
+              }
+              if (typeof d?.content === 'string' && d.content.length > 0) {
+                const resSplit = pushContentSplit(d.content);
+                if (resSplit.contentUpdated) chunkUpdated = true;
+                if (resSplit.reasoningUpdated) reasoningUpdated = true;
+              }
+            }
+          } catch {
+            // Ignore partial keepalive frames
+          }
+        }
+        if (reasoningUpdated) reasoningBatcher?.push(accumulatedReasoning);
+        if (chunkUpdated) deltaBatcher.push(accumulated);
+        if (streamRateLimitError) break;
+      }
+    } catch (err) {
+      deltaBatcher.cancel();
+      reasoningBatcher?.cancel();
+      throw err;
+    }
+
+    if (tagCarry) {
+      if (insideThinkTag) accumulatedReasoning += tagCarry;
+      else accumulated += tagCarry;
+      tagCarry = '';
+    }
+
+    if (streamRateLimitError) {
+      deltaBatcher.cancel();
+      reasoningBatcher?.cancel();
+      rateLimitCooldownUntilMs = Date.now() + 25000;
+      if (attempt < MAX_RETRIES) {
+        const waitMs = parseRetryAfterMs(upstream.headers, streamRateLimitError, attempt);
+        params.onRetryNotice?.({ attempt: attempt + 1, waitSeconds: Math.ceil(waitMs / 1000) });
+        await abortableSleep(waitMs, params.signal);
+        params.onRetryNotice?.(null);
+        continue;
+      }
+      return {
+        ok: false,
+        error: formatFriendlyRateLimitMessage(streamRateLimitError, activeProvider),
+        isRateLimit: true,
+      };
+    }
+
+    reasoningBatcher?.finish(accumulatedReasoning);
+    deltaBatcher.finish(accumulated);
+    return { ok: true, text: accumulated, reasoning: accumulatedReasoning };
+  }
+
+  return { ok: false, error: 'Anfrage-Limit überschritten. Bitte kurz warten.', isRateLimit: true };
+}
+
 export async function fetchSentenceAlternatives(params: {
   fullText: string;
   sentence: string;
@@ -1953,8 +2969,7 @@ export async function saveHistoryEntry(payload: {
     ...payload,
     createdAt: new Date().toISOString(),
   };
-  memoryHistory = [entry, ...memoryHistory].slice(0, 50);
-  setStoredString(STORAGE_KEY_HISTORY, JSON.stringify(memoryHistory));
+  memoryHistory = persistHistorySafely([entry, ...memoryHistory]);
   return memoryHistory;
 }
 
@@ -1966,8 +2981,7 @@ export async function deleteHistoryEntry(id: string): Promise<HistoryEntry[]> {
     const data = (await res.json()) as { entries?: HistoryEntry[] };
     return data.entries ?? [];
   }
-  memoryHistory = memoryHistory.filter((e) => e.id !== id);
-  setStoredString(STORAGE_KEY_HISTORY, JSON.stringify(memoryHistory));
+  memoryHistory = persistHistorySafely(memoryHistory.filter((e) => e.id !== id));
   return memoryHistory;
 }
 
@@ -2001,7 +3015,6 @@ export async function fetchWritingPreferences(): Promise<WritingPreferences> {
 
 export async function saveWritingPreferences(prefs: WritingPreferences): Promise<WritingPreferences> {
   memoryPreferences = prefs;
-  setStoredString(STORAGE_KEY_PREFS, JSON.stringify(prefs));
   const hasBackend = await detectBackend();
   if (hasBackend) {
     const res = await fetch('./api/preferences', {
@@ -2014,8 +3027,57 @@ export async function saveWritingPreferences(prefs: WritingPreferences): Promise
       memoryPreferences = saved;
       return saved;
     }
+    return memoryPreferences;
   }
+  setStoredString(STORAGE_KEY_PREFS, JSON.stringify(prefs));
   return memoryPreferences;
+}
+
+export async function fetchChatSessions(): Promise<ChatSession[]> {
+  const hasBackend = await detectBackend();
+  if (hasBackend) {
+    const res = await fetch('./api/chats');
+    if (!res.ok) return [];
+    const data = (await res.json()) as { sessions?: ChatSession[] };
+    return data.sessions ?? [];
+  }
+  return idbLoadChatSessions();
+}
+
+export async function saveChatSession(session: ChatSession): Promise<ChatSession[]> {
+  const hasBackend = await detectBackend();
+  if (hasBackend) {
+    const res = await fetch(`./api/chats/${encodeURIComponent(session.id)}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(session),
+    });
+    if (!res.ok) return [];
+    const data = (await res.json()) as { sessions?: ChatSession[] };
+    return data.sessions ?? [];
+  }
+  return idbSaveChatSession(session);
+}
+
+export async function deleteChatSession(id: string): Promise<ChatSession[]> {
+  const hasBackend = await detectBackend();
+  if (hasBackend) {
+    const res = await fetch(`./api/chats/${encodeURIComponent(id)}`, { method: 'DELETE' });
+    if (!res.ok) return [];
+    const data = (await res.json()) as { sessions?: ChatSession[] };
+    return data.sessions ?? [];
+  }
+  return idbDeleteChatSession(id);
+}
+
+export async function clearChatSessions(): Promise<ChatSession[]> {
+  const hasBackend = await detectBackend();
+  if (hasBackend) {
+    await fetch('./api/chats', { method: 'DELETE' });
+    return [];
+  }
+  await idbClearChatSessions();
+  return [];
 }
 
 export async function clearAllLocalData(): Promise<{
@@ -2037,6 +3099,9 @@ export async function clearAllLocalData(): Promise<{
     STORAGE_KEY_HISTORY,
     STORAGE_KEY_DARK_MODE,
     STORAGE_KEY_UI_LANG,
+    STORAGE_KEY_SEARCH_PROVIDER,
+    STORAGE_KEY_SEARCH_KEYS,
+    STORAGE_KEY_SEARXNG_URL,
   ].forEach(removeStoredString);
 
   memoryProvider = 'openrouter';
@@ -2050,6 +3115,11 @@ export async function clearAllLocalData(): Promise<{
   memoryPaidUnlocked = false;
   memoryPaidPasswordHash = '';
   memoryHistory = [];
+  memorySearchProvider = 'tavily';
+  memorySearchKeys = {};
+  memorySearxngUrl = '';
+
+  await idbClearChatSessions().catch(() => []);
 
   const defaultPrefs: WritingPreferences = {
     terms: [],
@@ -2078,6 +3148,7 @@ export async function clearAllLocalData(): Promise<{
       }),
       fetch('./api/openrouter/lock-paid', { method: 'POST' }),
       fetch('./api/history', { method: 'DELETE' }),
+      fetch('./api/chats', { method: 'DELETE' }),
       fetch('./api/preferences', {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },

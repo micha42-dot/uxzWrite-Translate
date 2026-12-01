@@ -171,8 +171,8 @@ export function PrivacyView({
 
         <p className="text-sm leading-relaxed text-neutral-700 dark:text-neutral-300">
           {isEn
-            ? 'In static web mode (e.g. GitHub Pages or Cloudflare Pages), your configuration and saved entries are stored exclusively in your own browser storage (localStorage / sessionStorage) and never leave your device unless you trigger an API request:'
-            : 'Im statischen Web-Betrieb (z. B. über GitHub Pages oder Cloudflare Pages) werden deine Konfiguration und manuell gesicherten Einträge ausschließlich lokal im Speicher deines Browsers (localStorage / sessionStorage) abgelegt:'}
+            ? 'In static web mode (e.g. GitHub Pages or Cloudflare Pages), your configuration and saved entries are stored exclusively in your browser localStorage and never leave your device unless you trigger an API request. In Node server mode, API keys are never written to localStorage — only compressed inside an encrypted HttpOnly cookie:'
+            : 'Im statischen Web-Betrieb (z. B. über GitHub Pages oder Cloudflare Pages) werden deine Konfiguration und manuell gesicherten Einträge ausschließlich im localStorage deines Browsers abgelegt. Im Node-Server-Modus werden keine API-Schlüssel im localStorage gespeichert, sondern komprimiert und verschlüsselt im HttpOnly-Cookie gehalten:'}
         </p>
 
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-xs">
@@ -180,8 +180,8 @@ export function PrivacyView({
             {
               key: 'uxz_provider / uxz_provider_keys / uxz_base_urls_by_provider',
               desc: isEn
-                ? 'Active AI provider, your saved per-provider API keys, and custom/EU endpoint URLs (optional, stored only if entered).'
-                : 'Aktiver KI-Anbieter, hinterlegte API-Schlüssel je Anbieter sowie eigene bzw. EU-Endpunkt-URLs (nur bei Eingabe).',
+                ? 'Active AI provider, your saved per-provider API keys (static mode only), and custom/EU endpoint URLs.'
+                : 'Aktiver KI-Anbieter, hinterlegte API-Schlüssel je Anbieter (nur im statischen Betrieb) sowie eigene bzw. EU-Endpunkt-URLs.',
             },
             {
               key: 'uxz_models_by_provider / uxz_secondary_models_by_provider / openrouter_enforce_zdr',
@@ -196,10 +196,10 @@ export function PrivacyView({
                 : 'Deine geschützten Begriffe, Schreibregeln sowie Optionen & Rate-Limit-Werte.',
             },
             {
-              key: 'uxz_history',
+              key: 'uxz_rewrite_history',
               desc: isEn
-                ? 'Manually saved editor & translation entries (up to 60 entries, only when you click Save).'
-                : 'Manuell über „Sichern“ gespeicherte Verlaufeinträge (max. 60 Einträge).',
+                ? 'Manually saved editor & translation entries (up to 50 entries / max 1.5 MB, only when you click Save).'
+                : 'Manuell über „Sichern“ gespeicherte Verlaufeinträge (max. 50 Einträge bzw. 1,5 MB).',
             },
             {
               key: 'uxz_dark_mode / uxz_ui_lang',
@@ -208,10 +208,16 @@ export function PrivacyView({
                 : 'Gewähltes Design (Hell/Dunkel) und Oberflächensprache (Deutsch/Englisch).',
             },
             {
-              key: 'uxz_paid_unlocked',
+              key: 'openrouter_dual_review / uxz_search_*',
               desc: isEn
-                ? 'Temporary session unlock state if paid-model password protection is configured.'
-                : 'Temporärer Entsperrstatus für kostenpflichtige Modelle (bei aktiviertem Passwortschutz).',
+                ? 'Two-Person Review state plus your selected Web Search provider (Tavily, Brave, Serper, Exa, SearXNG) and search API key in static mode.'
+                : 'Zwei-Augen-Prinzip-Status sowie dein gewählter Websuche-Anbieter (Tavily, Brave, Serper, Exa, SearXNG) inkl. Such-Key im statischen Betrieb.',
+            },
+            {
+              key: 'IndexedDB (uxz_chat_db)',
+              desc: isEn
+                ? 'Chat conversations, branches, and thinking transcripts in static browser mode (never written to localStorage; stored in session files in Node server mode).'
+                : 'Chat-Verläufe, Antwort-Varianten und Denkprozesse im statischen Browser-Betrieb (nicht im localStorage; im Server-Modus pro Sitzung gespeichert).',
             },
           ].map((item) => (
             <div

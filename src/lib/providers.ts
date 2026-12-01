@@ -351,12 +351,34 @@ export function getProviderDefinition(id?: string | null): ApiProviderDefinition
   return PROVIDER_MAP.get('openrouter')!;
 }
 
+export const REQUESTY_ALLOWED_HOSTS = new Set(['router.requesty.ai', 'router.eu.requesty.ai']);
+
 export function resolveProviderBaseUrl(id: ApiProviderId, customBaseUrl?: string | null): string {
   const def = getProviderDefinition(id);
   const candidate = (customBaseUrl || '').trim().replace(/\/+$/, '');
-  if ((id === 'custom' || id === 'requesty') && candidate) {
-    if (/^https?:\/\/.+/i.test(candidate)) {
-      return candidate;
+  if (!candidate) return def.defaultBaseUrl;
+
+  if (id === 'requesty') {
+    try {
+      const parsed = new URL(candidate);
+      if (parsed.protocol === 'https:' && REQUESTY_ALLOWED_HOSTS.has(parsed.hostname.toLowerCase())) {
+        const cleanPath = parsed.pathname.replace(/\/+$/, '') || '/v1';
+        return `${parsed.origin}${cleanPath}`;
+      }
+    } catch {
+      // fall back to default
+    }
+    return def.defaultBaseUrl;
+  }
+
+  if (id === 'custom') {
+    try {
+      const parsed = new URL(candidate);
+      if ((parsed.protocol === 'https:' || parsed.protocol === 'http:') && !parsed.username && !parsed.password) {
+        return `${parsed.origin}${parsed.pathname.replace(/\/+$/, '')}`;
+      }
+    } catch {
+      // fall back to default
     }
   }
   return def.defaultBaseUrl;

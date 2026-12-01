@@ -6,7 +6,7 @@ import { useUiLang } from '../lib/i18n';
 import { getProviderDefinition } from '../lib/providers';
 import type { OpenRouterStatus } from '../types';
 
-export type ActiveTab = 'editor' | 'translate' | 'rules' | 'history' | 'models' | 'privacy';
+export type ActiveTab = 'editor' | 'translate' | 'chat' | 'rules' | 'history' | 'models' | 'privacy';
 
 interface TopBarProps {
   activeTab: ActiveTab;
@@ -46,6 +46,7 @@ export function TopBar({
   const navItems: Array<{ id: ActiveTab; label: string; count?: number }> = [
     { id: 'editor', label: 'Editor' },
     { id: 'translate', label: isEn ? 'Translate' : 'Übersetzen' },
+    { id: 'chat', label: 'Chat' },
     {
       id: 'rules',
       label: isEn ? 'Glossary & Rules' : 'Wörterbuch & Regeln',

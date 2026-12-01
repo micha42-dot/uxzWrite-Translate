@@ -1,15 +1,26 @@
-import { useCallback, useEffect, useState } from 'react';
-import { HistoryView } from './components/HistoryView';
-import { ModelsView } from './components/ModelsView';
+import { Suspense, lazy, useCallback, useEffect, useState } from 'react';
 import { OpenRouterDrawer } from './components/OpenRouterDrawer';
-import { PaidModelsPasswordModal } from './components/PaidModelsPasswordModal';
-import { PreferencesView } from './components/PreferencesView';
-import { PrivacyView } from './components/PrivacyView';
-import { SettingsModal } from './components/SettingsModal';
+import type { DrawerTab } from './components/OpenRouterDrawer';
 import { TopBar } from './components/TopBar';
 import type { ActiveTab } from './components/TopBar';
 import { TranslateWorkspace } from './components/TranslateWorkspace';
 import { WriteWorkspace } from './components/WriteWorkspace';
+
+const ChatWorkspace = lazy(() =>
+  import('./components/ChatWorkspace').then((m) => ({ default: m.ChatWorkspace }))
+);
+const HistoryView = lazy(() => import('./components/HistoryView').then((m) => ({ default: m.HistoryView })));
+const ModelsView = lazy(() => import('./components/ModelsView').then((m) => ({ default: m.ModelsView })));
+const PreferencesView = lazy(() =>
+  import('./components/PreferencesView').then((m) => ({ default: m.PreferencesView }))
+);
+const PrivacyView = lazy(() => import('./components/PrivacyView').then((m) => ({ default: m.PrivacyView })));
+const SettingsModal = lazy(() =>
+  import('./components/SettingsModal').then((m) => ({ default: m.SettingsModal }))
+);
+const PaidModelsPasswordModal = lazy(() =>
+  import('./components/PaidModelsPasswordModal').then((m) => ({ default: m.PaidModelsPasswordModal }))
+);
 import {
   clearAllLocalData,
   clearHistoryEntries,
@@ -49,6 +60,7 @@ export default function App() {
     return 'editor';
   });
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [settingsTab, setSettingsTab] = useState<DrawerTab>('llm');
   const [workspaceSettingsOpen, setWorkspaceSettingsOpen] = useState(false);
   const [unlockModalOpen, setUnlockModalOpen] = useState(false);
   const [pendingUnlockModel, setPendingUnlockModel] = useState<OpenRouterModel | null>(null);
@@ -135,7 +147,7 @@ export default function App() {
     document.documentElement.lang = uiLang;
     try {
       window.localStorage.setItem('uxz_ui_lang', uiLang);
-      window.sessionStorage.setItem('uxz_ui_lang', uiLang);
+      window.sessionStorage.removeItem('uxz_ui_lang');
     } catch {
       // ignore storage errors
     }
@@ -152,6 +164,11 @@ export default function App() {
     window.addEventListener('hashchange', onHashChange);
     return () => window.removeEventListener('hashchange', onHashChange);
   }, [activeTab]);
+
+  const openDrawer = useCallback((tab: DrawerTab = 'llm') => {
+    setSettingsTab(tab);
+    setSettingsOpen(true);
+  }, []);
 
   function handleSelectTab(tab: ActiveTab) {
     setActiveTab(tab);
@@ -361,7 +378,7 @@ export default function App() {
         status={status}
         darkMode={darkMode}
         onToggleDarkMode={() => setDarkMode((v) => !v)}
-        onOpenSettings={() => setSettingsOpen(true)}
+        onOpenSettings={() => openDrawer('llm')}
         onOpenWorkspaceSettings={() => setWorkspaceSettingsOpen(true)}
       />
 
@@ -409,60 +426,82 @@ export default function App() {
             onChangeTargetLang={setTranslateTargetLang}
             onChangeTone={setTranslateTone}
             onChangeChanges={setTranslateChanges}
-            onOpenSettings={() => setSettingsOpen(true)}
+            onOpenSettings={() => openDrawer('llm')}
             onRequestUnlock={() => handleRequestUnlock()}
             onSelectModel={handleSelectModel}
             onSaveHistory={handleSaveHistory}
           />
         )}
 
-        {activeTab === 'rules' && (
-          <PreferencesView
-            preferences={preferences}
-            loading={preferencesLoading}
-            onUpdatePreferences={handleUpdatePreferences}
-          />
-        )}
+        <Suspense fallback={null}>
+          {activeTab === 'chat' && (
+            <ChatWorkspace
+              status={status}
+              preferences={preferences}
+              onOpenSettings={openDrawer}
+              onSendToEditor={(text) => {
+                setSourceText(text);
+                setRefinedText('');
+                setChanges([]);
+                handleSelectTab('editor');
+              }}
+              onSendToTranslate={(text) => {
+                setTranslateSourceText(text);
+                setTranslateTargetText('');
+                setTranslateChanges([]);
+                handleSelectTab('translate');
+              }}
+            />
+          )}
 
-        {activeTab === 'history' && (
-          <HistoryView
-            entries={history}
-            loading={historyLoading}
-            onLoadEntry={handleLoadHistoryEntry}
-            onDeleteEntry={handleDeleteHistoryEntry}
-            onClearAll={handleClearHistory}
-          />
-        )}
+          {activeTab === 'rules' && (
+            <PreferencesView
+              preferences={preferences}
+              loading={preferencesLoading}
+              onUpdatePreferences={handleUpdatePreferences}
+            />
+          )}
 
-        {activeTab === 'models' && (
-          <ModelsView
-            models={models}
-            loading={modelsLoading}
-            activeProvider={status.provider}
-            activeModel={status.model}
-            browserProvider={modelsProvider}
-            paidModelsUnlocked={status.paidModelsUnlocked}
-            showPaidLockControls={
-              status.provider === 'openrouter' ||
-              status.source === 'env' ||
-              status.paidModelsPasswordConfigured
-            }
-            onChangeBrowserProvider={async (p) => {
-              await refreshModels(p);
-            }}
-            onSelectModel={handleSelectModel}
-            onRequestUnlock={handleRequestUnlock}
-            onLockPaid={handleLockPaid}
-          />
-        )}
+          {activeTab === 'history' && (
+            <HistoryView
+              entries={history}
+              loading={historyLoading}
+              onLoadEntry={handleLoadHistoryEntry}
+              onDeleteEntry={handleDeleteHistoryEntry}
+              onClearAll={handleClearHistory}
+            />
+          )}
 
-        {activeTab === 'privacy' && (
-          <PrivacyView
-            onBackToEditor={() => handleSelectTab('editor')}
-            onOpenSettings={() => setSettingsOpen(true)}
-            onClearAllData={handleClearAllLocalData}
-          />
-        )}
+          {activeTab === 'models' && (
+            <ModelsView
+              models={models}
+              loading={modelsLoading}
+              activeProvider={status.provider}
+              activeModel={status.model}
+              browserProvider={modelsProvider}
+              paidModelsUnlocked={status.paidModelsUnlocked}
+              showPaidLockControls={
+                status.provider === 'openrouter' ||
+                status.source === 'env' ||
+                status.paidModelsPasswordConfigured
+              }
+              onChangeBrowserProvider={async (p) => {
+                await refreshModels(p);
+              }}
+              onSelectModel={handleSelectModel}
+              onRequestUnlock={handleRequestUnlock}
+              onLockPaid={handleLockPaid}
+            />
+          )}
+
+          {activeTab === 'privacy' && (
+            <PrivacyView
+              onBackToEditor={() => handleSelectTab('editor')}
+              onOpenSettings={() => setSettingsOpen(true)}
+              onClearAllData={handleClearAllLocalData}
+            />
+          )}
+        </Suspense>
       </main>
 
       <footer className="border-t border-neutral-200/80 dark:border-neutral-800/80 bg-white/80 dark:bg-[#0A0D14]/80 backdrop-blur-sm">
@@ -498,6 +537,7 @@ export default function App() {
 
       <OpenRouterDrawer
         open={settingsOpen}
+        initialTab={settingsTab}
         onClose={() => setSettingsOpen(false)}
         status={status}
         models={models}
@@ -509,23 +549,29 @@ export default function App() {
         onClearAllData={handleClearAllLocalData}
       />
 
-      <SettingsModal
-        open={workspaceSettingsOpen}
-        onClose={() => setWorkspaceSettingsOpen(false)}
-        preferences={preferences}
-        onUpdatePreferences={handleUpdatePreferences}
-      />
+      <Suspense fallback={null}>
+        {workspaceSettingsOpen && (
+          <SettingsModal
+            open={workspaceSettingsOpen}
+            onClose={() => setWorkspaceSettingsOpen(false)}
+            preferences={preferences}
+            onUpdatePreferences={handleUpdatePreferences}
+          />
+        )}
 
-      <PaidModelsPasswordModal
-        open={unlockModalOpen}
-        passwordConfigured={status.paidModelsPasswordConfigured}
-        pendingModel={pendingUnlockModel}
-        onClose={() => {
-          setUnlockModalOpen(false);
-          setPendingUnlockModel(null);
-        }}
-        onUnlock={handleUnlockPaid}
-      />
+        {unlockModalOpen && (
+          <PaidModelsPasswordModal
+            open={unlockModalOpen}
+            passwordConfigured={status.paidModelsPasswordConfigured}
+            pendingModel={pendingUnlockModel}
+            onClose={() => {
+              setUnlockModalOpen(false);
+              setPendingUnlockModel(null);
+            }}
+            onUnlock={handleUnlockPaid}
+          />
+        )}
+      </Suspense>
     </div>
     </UiLanguageContext.Provider>
   );
