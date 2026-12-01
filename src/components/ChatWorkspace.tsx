@@ -234,7 +234,7 @@ export function ChatWorkspace({
   const [editingMessageId, setEditingMessageId] = useState<string | null>(null);
   const [editingMessageText, setEditingMessageText] = useState('');
 
-  const [collapsedReasoning, setCollapsedReasoning] = useState<Record<string, boolean>>({});
+  const [expandedReasoning, setExpandedReasoning] = useState<Record<string, boolean>>({});
   const [expandedSources, setExpandedSources] = useState<Record<string, boolean>>({});
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [speakingId, setSpeakingId] = useState<string | null>(null);
@@ -246,6 +246,9 @@ export function ChatWorkspace({
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const autoFollowRef = useRef<boolean>(true);
+  const programmaticScrollRef = useRef<boolean>(false);
+  const lastScrollTopRef = useRef<number>(0);
 
   const speechSupported = useMemo(() => Boolean(getSpeechRecognitionCtor()), []);
 
@@ -331,22 +334,63 @@ export function ChatWorkspace({
     }
     const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
     setShowScrollToBottom(distanceFromBottom > 180);
+
+    if (!programmaticScrollRef.current) {
+      if (distanceFromBottom <= 24) {
+        autoFollowRef.current = true;
+      } else if (el.scrollTop < lastScrollTopRef.current - 2 || el.scrollTop > lastScrollTopRef.current + 2) {
+        autoFollowRef.current = false;
+      }
+    }
+    lastScrollTopRef.current = el.scrollTop;
   }, []);
 
   const scrollToBottom = useCallback(() => {
+    autoFollowRef.current = true;
     const el = scrollContainerRef.current;
     if (el) {
+      programmaticScrollRef.current = true;
       el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
+      lastScrollTopRef.current = el.scrollTop;
+      requestAnimationFrame(() => {
+        programmaticScrollRef.current = false;
+      });
     } else {
       messagesEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
     }
     setShowScrollToBottom(false);
   }, []);
 
+  const lastActiveMessage = activeSession.messages[activeSession.messages.length - 1];
+  const lastActiveAssistantEff =
+    lastActiveMessage?.role === 'assistant' ? getEffectiveAssistantState(lastActiveMessage) : null;
+  const isLastReasoningExpanded = Boolean(lastActiveMessage && expandedReasoning[lastActiveMessage.id]);
+
   useEffect(() => {
     const raf = requestAnimationFrame(updateScrollToBottomVisibility);
     return () => cancelAnimationFrame(raf);
   }, [activeSession.id, activeSession.messages.length, isStreaming, updateScrollToBottomVisibility]);
+
+  useEffect(() => {
+    if (!isStreaming || !autoFollowRef.current) return;
+    const el = scrollContainerRef.current;
+    if (!el) return;
+    const raf = requestAnimationFrame(() => {
+      programmaticScrollRef.current = true;
+      el.scrollTop = el.scrollHeight;
+      lastScrollTopRef.current = el.scrollTop;
+      setShowScrollToBottom(false);
+      requestAnimationFrame(() => {
+        programmaticScrollRef.current = false;
+      });
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [
+    isStreaming,
+    lastActiveAssistantEff?.content,
+    isLastReasoningExpanded ? lastActiveAssistantEff?.reasoning : '',
+    isLastReasoningExpanded,
+  ]);
 
   const persistSessionState = useCallback(async (nextSession: ChatSession) => {
     setSessions((prev) => {
@@ -470,6 +514,7 @@ export function ChatWorkspace({
     const controller = new AbortController();
     abortRef.current = controller;
 
+    autoFollowRef.current = true;
     setIsStreaming(true);
     setStreamingSessionId(baseSession.id);
     setChatError(null);
@@ -1344,6 +1389,16 @@ export function ChatWorkspace({
           <div className="relative flex-1 min-h-0 flex flex-col">
             <div
               ref={scrollContainerRef}
+              onWheel={(e) => {
+                if (e.deltaY < 0) {
+                  autoFollowRef.current = false;
+                } else if (e.deltaY > 0) {
+                  const el = scrollContainerRef.current;
+                  if (el && el.scrollHeight - el.scrollTop - el.clientHeight > 32) {
+                    autoFollowRef.current = false;
+                  }
+                }
+              }}
               onScroll={updateScrollToBottomVisibility}
               className="flex-1 min-h-0 overflow-y-auto px-4 sm:px-6 py-6"
             >
@@ -1486,7 +1541,7 @@ export function ChatWorkspace({
                   }
                   const isCurrentlyStreamingMsg =
                     isStreaming && streamingSessionId === activeSession.id && idx === activeSession.messages.length - 1;
-                  const reasoningCollapsed = Boolean(collapsedReasoning[msg.id]);
+                  const reasoningExpanded = Boolean(expandedReasoning[msg.id]);
                   const sourcesOpen = expandedSources[msg.id] ?? true;
 
                   return (
@@ -1558,13 +1613,13 @@ export function ChatWorkspace({
                         </div>
                       )}
 
-                      {/* Deep Thinking Accordion (DeepSeek-style reasoning block) */}
+                      {/* Deep Thinking Accordion (collapsed by default) */}
                       {eff.reasoning && eff.reasoning.trim().length > 0 && (
                         <div className="rounded-lg border border-neutral-200 dark:border-neutral-800 bg-neutral-50/70 dark:bg-[#080B10] overflow-hidden">
                           <button
                             type="button"
                             onClick={() =>
-                              setCollapsedReasoning((prev) => ({ ...prev, [msg.id]: !reasoningCollapsed }))
+                              setExpandedReasoning((prev) => ({ ...prev, [msg.id]: !reasoningExpanded }))
                             }
                             className="w-full px-3 py-2 flex items-center justify-between gap-2 text-xs font-medium text-neutral-700 dark:text-neutral-300 hover:bg-neutral-100/70 dark:hover:bg-neutral-900/50 cursor-pointer"
                           >
@@ -1584,14 +1639,14 @@ export function ChatWorkspace({
                                     : 'Denkprozess'}
                               </span>
                             </span>
-                            {reasoningCollapsed ? (
-                              <ChevronRight className="w-3.5 h-3.5 text-neutral-400" />
-                            ) : (
+                            {reasoningExpanded ? (
                               <ChevronDown className="w-3.5 h-3.5 text-neutral-400" />
+                            ) : (
+                              <ChevronRight className="w-3.5 h-3.5 text-neutral-400" />
                             )}
                           </button>
 
-                          {!reasoningCollapsed && (
+                          {reasoningExpanded && (
                             <div className="px-3.5 py-2.5 border-t border-neutral-200/80 dark:border-neutral-800/80 text-xs leading-relaxed text-neutral-600 dark:text-neutral-400 whitespace-pre-wrap font-mono">
                               {eff.reasoning}
                             </div>
@@ -1874,11 +1929,15 @@ export function ChatWorkspace({
                       <button
                         type="button"
                         onClick={() => abortRef.current?.abort()}
+                        title={isEn ? 'Working… Click to stop' : 'Arbeitet… Klicken zum Stoppen'}
                         aria-label={isEn ? 'Stop generating' : 'Stoppen'}
-                        className="h-8 px-3 rounded-md bg-neutral-950 dark:bg-white text-white dark:text-neutral-950 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                        className="relative h-8 w-8 rounded-full bg-neutral-950 dark:bg-white text-white dark:text-neutral-950 inline-flex items-center justify-center hover:opacity-90 transition-opacity cursor-pointer"
                       >
-                        <Square className="w-3 h-3 fill-current" />
-                        <span>{isEn ? 'Stop' : 'Stopp'}</span>
+                        <span
+                          className="absolute inset-[2px] rounded-full border-2 border-white/25 dark:border-neutral-950/25 border-t-white dark:border-t-neutral-950 animate-spin pointer-events-none"
+                          aria-hidden="true"
+                        />
+                        <Square className="w-2.5 h-2.5 fill-current relative z-10" />
                       </button>
                     ) : (
                       <button
@@ -1886,7 +1945,7 @@ export function ChatWorkspace({
                         disabled={!inputText.trim() && pendingAttachments.length === 0}
                         onClick={() => void handleSendMessage()}
                         aria-label={isEn ? 'Send message' : 'Senden'}
-                        className="h-8 w-8 rounded-md bg-neutral-950 dark:bg-white text-white dark:text-neutral-950 inline-flex items-center justify-center disabled:opacity-35 disabled:cursor-not-allowed cursor-pointer"
+                        className="h-8 w-8 rounded-full bg-neutral-950 dark:bg-white text-white dark:text-neutral-950 inline-flex items-center justify-center disabled:opacity-35 disabled:cursor-not-allowed cursor-pointer transition-opacity"
                       >
                         <ArrowUp className="w-4 h-4" />
                       </button>
