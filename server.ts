@@ -3184,6 +3184,7 @@ async function startServer() {
       temperature = 0.6,
       model: requestedModel,
       preferences: bodyPreferences,
+      webSearch,
     } = req.body as {
       messages?: Array<{ role?: string; content?: string }>;
       systemPrompt?: string;
@@ -3191,6 +3192,7 @@ async function startServer() {
       temperature?: number;
       model?: string;
       preferences?: PromptPreferencesInput;
+      webSearch?: { active?: boolean; provider?: string };
     };
 
     if (!Array.isArray(rawMessages) || rawMessages.length === 0) {
@@ -3247,6 +3249,16 @@ async function startServer() {
       if (customBlock) {
         systemParts.push(customBlock);
       }
+    }
+    if (webSearch?.active) {
+      const today = new Date().toISOString().slice(0, 10);
+      const providerLabel =
+        typeof webSearch.provider === 'string' && webSearch.provider.trim()
+          ? webSearch.provider.trim().slice(0, 60)
+          : 'Web Search';
+      systemParts.push(
+        `Live-Websuche (${providerLabel}) ist für diese Unterhaltung AKTIV (heutiges Datum: ${today}). Echtzeit-Suchergebnisse aus dem Internet werden automatisch direkt mit der Nutzeranfrage mitgeliefert. Nutze diese Live-Ergebnisse mit Quellenangaben ([1], [2]…) und behaupte NIEMALS, du hättest keinen Zugriff auf das Internet oder aktuelle Informationen.`
+      );
     }
 
     const clampedTemp =

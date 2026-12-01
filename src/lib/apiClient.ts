@@ -543,6 +543,12 @@ export async function fetchOpenRouterStatus(): Promise<OpenRouterStatus> {
     if (data.provider && isValidProviderId(data.provider)) {
       memoryProvider = data.provider;
     }
+    if (data.search?.provider && isValidSearchProviderId(data.search.provider)) {
+      memorySearchProvider = data.search.provider;
+    }
+    if (typeof data.search?.searxngUrl === 'string') {
+      memorySearxngUrl = data.search.searxngUrl;
+    }
     return { ...data, backendAvailable: true };
   }
 
@@ -1037,7 +1043,10 @@ export async function saveSearchConfig(params: {
       if (!res.ok) {
         return { ok: false, error: data.error || 'Websuche-Konfiguration fehlgeschlagen.' };
       }
-      memorySearchProvider = target;
+      memorySearchProvider =
+        data.search?.provider && isValidSearchProviderId(data.search.provider)
+          ? data.search.provider
+          : target;
       if (cleanKey) memorySearchKeys[target] = cleanKey;
       if (cleanUrl) memorySearxngUrl = cleanUrl;
       purgeSensitiveBrowserStorage();
@@ -2008,6 +2017,7 @@ export async function streamChatRequest(params: {
   temperature?: number;
   model: string;
   preferences?: WritingPreferences;
+  webSearch?: { active: boolean; provider?: string };
   signal: AbortSignal;
   onDelta: (accumulatedText: string) => void;
   onReasoningDelta?: (accumulatedReasoning: string) => void;
@@ -2039,6 +2049,7 @@ export async function streamChatRequest(params: {
           temperature: params.temperature ?? 0.6,
           model: params.model,
           preferences: params.preferences,
+          webSearch: params.webSearch,
         }),
       });
 
@@ -2192,6 +2203,15 @@ export async function streamChatRequest(params: {
   if (params.applyPreferences ?? true) {
     const customBlock = buildGlossaryAndRulesPromptBlock(activePreferences);
     if (customBlock) systemParts.push(customBlock);
+  }
+  if (params.webSearch?.active) {
+    const today = new Date().toISOString().slice(0, 10);
+    const providerLabel = params.webSearch.provider?.trim() || 'Web Search';
+    systemParts.push(
+      isEnglishUi()
+        ? `Live Web Search (${providerLabel}) is ACTIVE for this conversation (today's date: ${today}). Real-time search results from the internet are automatically retrieved and attached to the user's message. Answer directly using those live sources with inline citations ([1], [2]…) and NEVER claim you lack internet or web access.`
+        : `Live-Websuche (${providerLabel}) ist für diese Unterhaltung AKTIV (heutiges Datum: ${today}). Echtzeit-Suchergebnisse aus dem Internet werden automatisch direkt mit der Nutzeranfrage mitgeliefert. Nutze diese Live-Ergebnisse mit Quellenangaben ([1], [2]…) und behaupte NIEMALS, du hättest keinen Zugriff auf das Internet oder aktuelle Informationen.`
+    );
   }
   const systemText = systemParts.join('\n\n');
   const clampedTemp = Math.min(1.5, Math.max(0, params.temperature ?? 0.6));

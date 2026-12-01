@@ -367,9 +367,15 @@ export default function App() {
     preferences.terms.filter((t) => t.enabled).length +
     preferences.rules.filter((r) => r.enabled).length;
 
+  const isChatTab = activeTab === 'chat';
+
   return (
     <UiLanguageContext.Provider value={{ uiLang, setUiLang }}>
-    <div className="min-h-screen flex flex-col bg-[#F8F9FA] dark:bg-[#090C12] bg-grid-pattern text-neutral-900 dark:text-neutral-100 transition-colors">
+    <div
+      className={`${
+        isChatTab ? 'h-dvh overflow-hidden' : 'min-h-screen'
+      } flex flex-col bg-[#F8F9FA] dark:bg-[#090C12] bg-grid-pattern text-neutral-900 dark:text-neutral-100 transition-colors`}
+    >
       <TopBar
         activeTab={activeTab}
         onSelectTab={handleSelectTab}
@@ -382,7 +388,7 @@ export default function App() {
         onOpenWorkspaceSettings={() => setWorkspaceSettingsOpen(true)}
       />
 
-      <main className="flex-1">
+      <main className={isChatTab ? 'flex-1 min-h-0 flex flex-col' : 'flex-1'}>
         {activeTab === 'editor' && (
           <WriteWorkspace
             status={status}
@@ -504,36 +510,38 @@ export default function App() {
         </Suspense>
       </main>
 
-      <footer className="border-t border-neutral-200/80 dark:border-neutral-800/80 bg-white/80 dark:bg-[#0A0D14]/80 backdrop-blur-sm">
-        <div className="max-w-[1440px] mx-auto px-4 sm:px-6 py-2.5 flex flex-wrap items-center justify-between gap-3 text-[11.5px] leading-snug text-neutral-500 dark:text-neutral-400">
-          <span>
-            {uiLang === 'en'
-              ? 'No self-hosted tracking — all settings & keys stay local in your browser.'
-              : 'Kein eigenes Tracking – alle Einstellungen & Keys bleiben lokal im Browser.'}
-          </span>
-          <div className="flex items-center gap-4 shrink-0">
-            <button
-              type="button"
-              onClick={() => handleSelectTab('privacy')}
-              className={`font-medium underline underline-offset-4 transition-colors whitespace-nowrap cursor-pointer ${
-                activeTab === 'privacy'
-                  ? 'text-neutral-950 dark:text-white'
-                  : 'text-neutral-700 dark:text-neutral-300 hover:text-neutral-950 dark:hover:text-white'
-              }`}
-            >
-              {uiLang === 'en' ? 'Privacy & Data Flows' : 'Datenschutz & Datenflüsse'}
-            </button>
-            <a
-              href="https://michaelfoertsch.de/impressum.html"
-              target="_blank"
-              rel="noopener noreferrer"
-              className="font-medium text-neutral-700 dark:text-neutral-300 hover:text-neutral-950 dark:hover:text-white underline underline-offset-4 transition-colors whitespace-nowrap"
-            >
-              {uiLang === 'en' ? 'Imprint' : 'Impressum'}
-            </a>
+      {!isChatTab && (
+        <footer className="border-t border-neutral-200/80 dark:border-neutral-800/80 bg-white/80 dark:bg-[#0A0D14]/80 backdrop-blur-sm">
+          <div className="max-w-[1440px] mx-auto px-4 sm:px-6 py-2.5 flex flex-wrap items-center justify-between gap-3 text-[11.5px] leading-snug text-neutral-500 dark:text-neutral-400">
+            <span>
+              {uiLang === 'en'
+                ? 'No self-hosted tracking — all settings & keys stay local in your browser.'
+                : 'Kein eigenes Tracking – alle Einstellungen & Keys bleiben lokal im Browser.'}
+            </span>
+            <div className="flex items-center gap-4 shrink-0">
+              <button
+                type="button"
+                onClick={() => handleSelectTab('privacy')}
+                className={`font-medium underline underline-offset-4 transition-colors whitespace-nowrap cursor-pointer ${
+                  activeTab === 'privacy'
+                    ? 'text-neutral-950 dark:text-white'
+                    : 'text-neutral-700 dark:text-neutral-300 hover:text-neutral-950 dark:hover:text-white'
+                }`}
+              >
+                {uiLang === 'en' ? 'Privacy & Data Flows' : 'Datenschutz & Datenflüsse'}
+              </button>
+              <a
+                href="https://michaelfoertsch.de/impressum.html"
+                target="_blank"
+                rel="noopener noreferrer"
+                className="font-medium text-neutral-700 dark:text-neutral-300 hover:text-neutral-950 dark:hover:text-white underline underline-offset-4 transition-colors whitespace-nowrap"
+              >
+                {uiLang === 'en' ? 'Imprint' : 'Impressum'}
+              </a>
+            </div>
           </div>
-        </div>
-      </footer>
+        </footer>
+      )}
 
       <OpenRouterDrawer
         open={settingsOpen}

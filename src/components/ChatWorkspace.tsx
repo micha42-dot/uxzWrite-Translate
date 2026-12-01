@@ -132,7 +132,11 @@ function getEffectiveAssistantState(msg: ChatMessage): {
   };
 }
 
-function buildUserTurnWithContext(msg: ChatMessage, sources?: ChatSearchSource[]): string {
+function buildUserTurnWithContext(
+  msg: ChatMessage,
+  sources?: ChatSearchSource[],
+  searchProviderLabel?: string
+): string {
   const parts: string[] = [];
   if (msg.attachments && msg.attachments.length > 0) {
     const attachedBlocks = msg.attachments
@@ -145,7 +149,11 @@ function buildUserTurnWithContext(msg: ChatMessage, sources?: ChatSearchSource[]
       .map((s, idx) => `[${idx + 1}] ${s.title} (${s.url})\n${s.snippet}`)
       .join('\n\n');
     parts.push(
-      `Aktuelle Websuche-Ergebnisse (beziehe dich bei Fakten mit [1], [2]… auf diese Quellen):\n${sourceLines}`
+      `Aktuelle Live-Websuche-Ergebnisse (${searchProviderLabel || 'Web Search'}, beziehe dich bei Fakten mit [1], [2]… auf diese Quellen):\n${sourceLines}`
+    );
+  } else if (sources && sources.length === 0) {
+    parts.push(
+      `[Live-Websuche über ${searchProviderLabel || 'Web Search'} wurde ausgeführt, lieferte für diese exakte Formulierung jedoch 0 Treffer.]`
     );
   }
   parts.push(msg.content);
@@ -184,7 +192,9 @@ export function ChatWorkspace({
     createEmptySession(isEn ? 'New Chat' : 'Neuer Chat')
   );
 
-  const [sidebarOpen, setSidebarOpen] = useState(true);
+  const [sidebarOpen, setSidebarOpen] = useState(() =>
+    typeof window !== 'undefined' ? window.innerWidth >= 768 : true
+  );
   const [sidebarSearch, setSidebarSearch] = useState('');
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const [renameValue, setRenameValue] = useState('');
@@ -192,8 +202,21 @@ export function ChatWorkspace({
 
   const [optionsOpen, setOptionsOpen] = useState(false);
   const [applyPreferences, setApplyPreferences] = useState(true);
-  const [webSearchEnabled, setWebSearchEnabled] = useState(false);
+  const [webSearchEnabled, setWebSearchEnabled] = useState<boolean>(() =>
+    Boolean(status.search?.configured)
+  );
   const [searchingWeb, setSearchingWeb] = useState(false);
+  const prevSearchConfiguredRef = useRef<boolean>(Boolean(status.search?.configured));
+
+  useEffect(() => {
+    const isNowConfigured = Boolean(status.search?.configured);
+    if (isNowConfigured && !prevSearchConfiguredRef.current) {
+      setWebSearchEnabled(true);
+    } else if (!isNowConfigured && prevSearchConfiguredRef.current) {
+      setWebSearchEnabled(false);
+    }
+    prevSearchConfiguredRef.current = isNowConfigured;
+  }, [status.search?.configured]);
 
   const [inputText, setInputText] = useState('');
   const [pendingAttachments, setPendingAttachments] = useState<ChatAttachment[]>([]);
@@ -336,6 +359,9 @@ export function ChatWorkspace({
     setChatError(null);
     setEditingMessageId(null);
     setPendingAttachments([]);
+    if (typeof window !== 'undefined' && window.innerWidth < 768) {
+      setSidebarOpen(false);
+    }
     textareaRef.current?.focus();
   }
 
@@ -427,27 +453,30 @@ export function ChatWorkspace({
 
     let liveSources: ChatSearchSource[] | undefined;
     let searchQueryUsed: string | undefined;
+    const searchProviderLabel = searchDef?.name || status.search?.provider || 'Web Search';
+    const webSearchActive = Boolean(webSearchEnabled && status.search?.configured);
 
-    if (webSearchEnabled && latestUserMsg) {
-      setSearchingWeb(true);
-      searchQueryUsed = latestUserMsg.content.trim().slice(0, 220);
-      const searchRes = await executeWebSearch(searchQueryUsed, 5, controller.signal);
-      setSearchingWeb(false);
-      if (controller.signal.aborted) {
-        setIsStreaming(false);
-        setStreamingSessionId(null);
-        return;
-      }
-      if (!searchRes.ok) {
-        if (searchRes.notConfigured) {
+    if (webSearchActive && latestUserMsg) {
+      const candidateQuery = latestUserMsg.content.trim().slice(0, 220);
+      if (candidateQuery) {
+        setSearchingWeb(true);
+        searchQueryUsed = candidateQuery;
+        const searchRes = await executeWebSearch(searchQueryUsed, 5, controller.signal);
+        setSearchingWeb(false);
+        if (controller.signal.aborted) {
+          setIsStreaming(false);
+          setStreamingSessionId(null);
+          return;
+        }
+        if (!searchRes.ok) {
           setChatError(searchRes.error);
           setIsStreaming(false);
           setStreamingSessionId(null);
-          onOpenSettings('search');
+          if (searchRes.notConfigured) {
+            onOpenSettings('search');
+          }
           return;
         }
-        setChatError(searchRes.error);
-      } else {
         liveSources = searchRes.sources;
       }
     }
@@ -462,7 +491,11 @@ export function ChatWorkspace({
         }
         return {
           role: 'user' as const,
-          content: buildUserTurnWithContext(m, idx === actualUserIdx ? liveSources : undefined),
+          content: buildUserTurnWithContext(
+            m,
+            idx === actualUserIdx ? liveSources : undefined,
+            searchProviderLabel
+          ),
         };
       })
       .filter((m) => m.content.trim().length > 0);
@@ -530,6 +563,7 @@ export function ChatWorkspace({
         temperature: baseSession.temperature ?? 0.6,
         model: status.model,
         preferences,
+        webSearch: webSearchActive ? { active: true, provider: searchProviderLabel } : undefined,
         signal: controller.signal,
         onDelta: (accText) => {
           updateAssistantPlaceholder({ content: accText });
@@ -896,25 +930,25 @@ export function ChatWorkspace({
       },
       {
         title: isEn ? 'Live Web Research' : 'Live-Webrecherche',
-        subtitle: status.search?.configured
-          ? `${searchDef?.shortName} · ${isEn ? 'ready' : 'bereit'}`
+        subtitle: status.search?.configured && searchDef
+          ? `${searchDef.shortName} · ${isEn ? 'ready' : 'bereit'}`
           : isEn
-            ? 'Configure Tavily / Brave / SearXNG'
-            : 'Tavily / Brave / SearXNG anbinden',
+            ? 'Live answers with citations'
+            : 'Aktuelle Fakten mit Quellen',
         prompt: isEn
           ? 'Search for the latest open-weight reasoning models released in 2025/2026 and summarize their key benchmark strengths with citations.'
           : 'Recherchiere aktuelle Open-Weight-Reasoning-Modelle (2025/2026) und fasse ihre Stärken knapp mit Quellen zusammen.',
         useSearch: true,
       },
     ],
-    [isEn, status.search?.configured, searchDef?.shortName]
+    [isEn, status.search?.configured, searchDef]
   );
 
   const shortModelName = status.model.split('/').pop() || status.model;
 
   return (
     <div
-      className="max-w-[1440px] mx-auto px-3 sm:px-6 py-4"
+      className="relative flex-1 min-h-0 w-full flex bg-white dark:bg-[#0B0F17] overflow-hidden"
       onDragOver={(e) => {
         e.preventDefault();
         setDragOver(true);
@@ -932,27 +966,34 @@ export function ChatWorkspace({
         }
       }}
     >
-      <div className="relative flex h-[calc(100vh-11.5rem)] min-h-[540px] rounded-xl border border-neutral-200 dark:border-neutral-800 bg-white dark:bg-[#0B0F17] overflow-hidden shadow-xs">
-        {dragOver && (
-          <div className="absolute inset-0 z-30 bg-white/85 dark:bg-[#0B0F17]/85 backdrop-blur-xs flex items-center justify-center border-2 border-dashed border-neutral-900 dark:border-white rounded-xl pointer-events-none">
-            <div className="text-center space-y-1">
-              <Paperclip className="w-6 h-6 mx-auto text-neutral-900 dark:text-white" />
-              <p className="text-sm font-medium text-neutral-900 dark:text-white">
-                {isEn ? 'Drop text or code files to attach' : 'Text- oder Code-Dateien hier ablegen'}
-              </p>
-            </div>
+      {dragOver && (
+        <div className="absolute inset-0 z-30 bg-white/85 dark:bg-[#0B0F17]/85 backdrop-blur-xs flex items-center justify-center border-2 border-dashed border-neutral-900 dark:border-white pointer-events-none">
+          <div className="text-center space-y-1">
+            <Paperclip className="w-6 h-6 mx-auto text-neutral-900 dark:text-white" />
+            <p className="text-sm font-medium text-neutral-900 dark:text-white">
+              {isEn ? 'Drop text or code files to attach' : 'Text- oder Code-Dateien hier ablegen'}
+            </p>
           </div>
-        )}
+        </div>
+      )}
 
-        {/* Collapsible Conversations Sidebar */}
-        {sidebarOpen && (
-          <aside className="w-64 lg:w-72 shrink-0 border-r border-neutral-200 dark:border-neutral-800 bg-neutral-50/70 dark:bg-[#080B10] flex flex-col max-md:absolute max-md:inset-y-0 max-md:left-0 max-md:z-20 max-md:shadow-xl">
-            <div className="p-3 border-b border-neutral-200 dark:border-neutral-800 space-y-2.5">
-              <button
-                type="button"
-                onClick={handleNewChat}
-                className="w-full h-9 px-3 rounded-md bg-neutral-950 dark:bg-white text-white dark:text-neutral-950 text-xs font-semibold flex items-center justify-center gap-1.5 hover:opacity-90 transition-opacity cursor-pointer"
-              >
+      {sidebarOpen && (
+        <div
+          className="md:hidden absolute inset-0 z-10 bg-black/30"
+          onClick={() => setSidebarOpen(false)}
+          aria-hidden="true"
+        />
+      )}
+
+      {/* Collapsible Conversations Sidebar */}
+      {sidebarOpen && (
+        <aside className="w-64 lg:w-72 shrink-0 border-r border-neutral-200 dark:border-neutral-800 bg-neutral-50/70 dark:bg-[#080B10] flex flex-col max-md:absolute max-md:inset-y-0 max-md:left-0 max-md:z-20 max-md:shadow-xl">
+          <div className="p-3 border-b border-neutral-200 dark:border-neutral-800 space-y-2.5">
+            <button
+              type="button"
+              onClick={handleNewChat}
+              className="w-full h-9 px-3 rounded-md bg-neutral-950 dark:bg-white text-white dark:text-neutral-950 text-xs font-semibold flex items-center justify-center gap-1.5 hover:opacity-90 transition-opacity cursor-pointer"
+            >
                 <Plus className="w-3.5 h-3.5" />
                 <span>{isEn ? 'New Chat' : 'Neuer Chat'}</span>
               </button>
@@ -1028,6 +1069,9 @@ export function ChatWorkspace({
                             setActiveSessionId(sess.id);
                             setChatError(null);
                             setEditingMessageId(null);
+                            if (typeof window !== 'undefined' && window.innerWidth < 768) {
+                              setSidebarOpen(false);
+                            }
                           }}
                           className="flex-1 min-w-0 text-left truncate cursor-pointer"
                         >
@@ -1107,10 +1151,10 @@ export function ChatWorkspace({
         )}
 
         {/* Main Chat Area */}
-        <div className="flex-1 flex flex-col min-w-0">
+        <div className="flex-1 flex flex-col min-w-0 min-h-0">
           {/* Header Strip */}
-          <div className="px-4 py-2.5 border-b border-neutral-200 dark:border-neutral-800 flex items-center justify-between gap-2 bg-white/70 dark:bg-[#0B0F17]/70">
-            <div className="flex items-center gap-2 min-w-0">
+          <div className="px-4 sm:px-6 py-2.5 border-b border-neutral-200/70 dark:border-neutral-800/70 flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2.5 min-w-0">
               <button
                 type="button"
                 onClick={() => setSidebarOpen((v) => !v)}
@@ -1125,32 +1169,6 @@ export function ChatWorkspace({
             </div>
 
             <div className="flex items-center gap-1.5 shrink-0">
-              <button
-                type="button"
-                onClick={() => onOpenSettings('llm')}
-                className="inline-flex items-center gap-1.5 h-8 px-2.5 rounded-md border border-neutral-200 dark:border-neutral-800 text-xs font-mono text-neutral-700 dark:text-neutral-300 hover:border-neutral-900 dark:hover:border-neutral-200 cursor-pointer"
-              >
-                <span className="text-neutral-400">{providerDef.shortName}</span>
-                <span>·</span>
-                <span className="max-w-[130px] truncate">{shortModelName}</span>
-              </button>
-
-              <button
-                type="button"
-                onClick={() => onOpenSettings('search')}
-                title={isEn ? 'Configure Web Search APIs' : 'Such-APIs einrichten'}
-                className={`inline-flex items-center gap-1.5 h-8 px-2.5 rounded-md border text-xs font-medium cursor-pointer ${
-                  status.search?.configured
-                    ? 'border-emerald-300 dark:border-emerald-900/70 text-emerald-800 dark:text-emerald-300 bg-emerald-50/50 dark:bg-emerald-950/20'
-                    : 'border-neutral-200 dark:border-neutral-800 text-neutral-600 dark:text-neutral-300 hover:border-neutral-900 dark:hover:border-neutral-200'
-                }`}
-              >
-                <Globe className="w-3.5 h-3.5" />
-                <span className="hidden sm:inline font-mono">
-                  {status.search?.configured && searchDef ? searchDef.shortName : isEn ? 'Search API' : 'Such-API'}
-                </span>
-              </button>
-
               <button
                 type="button"
                 onClick={() => setOptionsOpen((v) => !v)}
@@ -1246,7 +1264,7 @@ export function ChatWorkspace({
           )}
 
           {/* Conversation Scroll Container */}
-          <div className="flex-1 overflow-y-auto px-4 sm:px-6 py-6">
+          <div className="flex-1 min-h-0 overflow-y-auto px-4 sm:px-6 py-6">
             <div className="max-w-3xl mx-auto space-y-6">
               {activeSession.messages.length === 0 ? (
                 <div className="pt-6 sm:pt-12 space-y-8">
@@ -1603,7 +1621,7 @@ export function ChatWorkspace({
           </div>
 
           {/* Bottom Composer */}
-          <div className="px-4 sm:px-6 pb-4 pt-2 border-t border-neutral-200/80 dark:border-neutral-800/80 bg-white dark:bg-[#0B0F17]">
+          <div className="px-4 sm:px-6 pb-5 pt-2 bg-white dark:bg-[#0B0F17]">
             <div className="max-w-3xl mx-auto space-y-2">
               {retryNotice && (
                 <div className="px-3 py-1.5 rounded-md border border-amber-200 dark:border-amber-900/70 bg-amber-50 dark:bg-amber-950/30 text-xs text-amber-900 dark:text-amber-200">
@@ -1700,7 +1718,7 @@ export function ChatWorkspace({
                     <button
                       type="button"
                       onClick={handleToggleWebSearch}
-                      aria-pressed={webSearchEnabled}
+                      aria-pressed={webSearchEnabled && Boolean(status.search?.configured)}
                       className={`inline-flex items-center gap-1.5 h-8 px-2.5 rounded-md border text-xs font-medium transition-colors cursor-pointer ${
                         webSearchEnabled && status.search?.configured
                           ? 'border-neutral-950 dark:border-white bg-neutral-950 dark:bg-white text-white dark:text-neutral-950'
@@ -1709,13 +1727,8 @@ export function ChatWorkspace({
                     >
                       <Globe className="w-3.5 h-3.5" />
                       <span>
-                        {status.search?.configured
-                          ? isEn
-                            ? `Web Search (${searchDef?.shortName})`
-                            : `Websuche (${searchDef?.shortName})`
-                          : isEn
-                            ? 'Set up Web Search'
-                            : 'Websuche einrichten'}
+                        {isEn ? 'Web Search' : 'Websuche'}
+                        {status.search?.configured && searchDef ? ` · ${searchDef.shortName}` : ''}
                       </span>
                     </button>
 
@@ -1769,7 +1782,6 @@ export function ChatWorkspace({
             </div>
           </div>
         </div>
-      </div>
     </div>
   );
 }
