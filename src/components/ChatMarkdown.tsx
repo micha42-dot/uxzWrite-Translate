@@ -1,6 +1,6 @@
 import { Fragment, useState } from 'react';
 import type { ReactNode } from 'react';
-import { Check, Copy } from 'lucide-react';
+import { Check, Copy, Languages, PenLine } from 'lucide-react';
 import { useUiLang } from '../lib/i18n';
 import type { ChatSearchSource } from '../types';
 
@@ -25,8 +25,16 @@ function getSourceHost(rawUrl: string): string {
 }
 
 function expandCitationNumbers(token: string): number[] | null {
+  // Normalize escaped brackets or fullwidth brackets: \[1\] or 【1】
+  const normalized = token
+    .replace(/\\\[/g, '[')
+    .replace(/\\\]/g, ']')
+    .replace(/【/g, '[')
+    .replace(/】/g, ']')
+    .trim();
+
   // Handle "[1]–[5]" or "[1]-[5]"
-  const bracketRange = token.match(/^\[(\d+)\]\s*[–-]\s*\[(\d+)\]$/);
+  const bracketRange = normalized.match(/^\[(\d+)\]\s*[–-]\s*\[(\d+)\]$/);
   if (bracketRange) {
     const start = Number(bracketRange[1]);
     const end = Number(bracketRange[2]);
@@ -36,9 +44,14 @@ function expandCitationNumbers(token: string): number[] | null {
     return [start, end];
   }
 
-  // Handle "[1]", "[1, 3]", "[1–5]", "[1, 3–5]"
-  const inner = token.slice(1, -1).trim();
-  const segments = inner.split(/\s*,\s*/);
+  // Handle "[1]", "[1, 3]", "[1; 3]", "[1–5]", "[Quelle 1, 2]", "[Source 1]"
+  const inner = normalized
+    .slice(1, -1)
+    .replace(/^(?:Quellen?|Sources?|Ref\.?)\s*:?\s*/i, '')
+    .trim();
+  if (!inner) return null;
+
+  const segments = inner.split(/\s*[,;]\s*/);
   const nums: number[] = [];
   for (const seg of segments) {
     const dash = seg.match(/^(\d+)\s*[–-]\s*(\d+)$/);
@@ -92,7 +105,7 @@ function renderCitationToken(token: string, sources: ChatSearchSource[] | undefi
             rel="noopener noreferrer"
             title={`${src.title} (${host})`}
             aria-label={`Quelle ${n}: ${src.title}`}
-            className="inline-flex items-center px-1 py-0 rounded bg-neutral-100 dark:bg-neutral-800/90 border border-neutral-300/80 dark:border-neutral-700 text-[11px] font-mono font-semibold text-neutral-800 dark:text-neutral-200 hover:bg-neutral-950 hover:text-white dark:hover:bg-white dark:hover:text-neutral-950 hover:border-neutral-950 dark:hover:border-white transition-colors no-underline"
+            className="inline-flex items-center px-1.5 py-0 rounded bg-sky-50 dark:bg-sky-950/60 border border-sky-200 dark:border-sky-800/80 text-[11px] font-mono font-semibold text-sky-700 dark:text-sky-300 underline decoration-sky-400/70 underline-offset-2 hover:bg-sky-600 hover:text-white dark:hover:bg-sky-400 dark:hover:text-neutral-950 hover:border-sky-600 dark:hover:border-sky-400 transition-colors cursor-pointer"
           >
             [{n}]
           </a>
@@ -146,10 +159,13 @@ function CodeBlock({ language, code }: { language: string; code: string }) {
   );
 }
 
-function renderInline(text: string, sources?: ChatSearchSource[]): ReactNode[] {
-  // Tokenize inline code, bold, italic, strikethrough, markdown links, and numeric source citations
+function renderInline(rawText: string, sources?: ChatSearchSource[]): ReactNode[] {
+  // Strip stray HTML superscript wrappers models occasionally put around citations
+  const text = rawText.replace(/<\/?sup>/gi, '');
+
+  // Tokenize inline code, bold, italic, strikethrough, real markdown links, and numeric source citations
   const tokenRegex =
-    /(`[^`\n]+`|\*\*[^*\n]+?\*\*|__[^_\n]+?__|~~[^~\n]+?~~|\*[^*\n]+?\*|\[([^\]\n]+)\]\(([^)\s]+)\)|\[\d+\]\s*[–-]\s*\[\d+\]|\[\d+(?:\s*[,–-]\s*\d+)*\])/g;
+    /(`[^`\n]+`|\*\*[^*\n]+?\*\*|__[^_\n]+?__|~~[^~\n]+?~~|\*[^*\n]+?\*|\[([^\]\n]+)\]\(((?:https?:\/\/|mailto:|\/|#)[^)\s]+)\)|(?:\\)?\[\d+(?:\\)?\]\s*[–-]\s*(?:\\)?\[\d+(?:\\)?\]|(?:\\)?\[(?:(?:Quellen?|Sources?|Ref\.?)\s*:?\s*)?\d+(?:\s*[,;–-]\s*\d+)*(?:\\)?\]|【\d+(?:\s*[,;–-]\s*\d+)*】)/gi;
   const nodes: ReactNode[] = [];
   let lastIndex = 0;
   let keyCounter = 0;
@@ -200,15 +216,15 @@ function renderInline(text: string, sources?: ChatSearchSource[]): ReactNode[] {
             href={safeHref}
             target="_blank"
             rel="noopener noreferrer"
-            className="underline underline-offset-4 text-neutral-950 dark:text-white hover:opacity-75 transition-opacity"
+            className="underline underline-offset-4 text-neutral-950 dark:text-white hover:opacity-75 transition-opacity cursor-pointer"
           >
-            {match[2]}
+            {renderInline(match[2], sources)}
           </a>
         );
       } else {
         nodes.push(<Fragment key={`a-${keyCounter++}`}>{match[2]}</Fragment>);
       }
-    } else if (token.startsWith('[')) {
+    } else if (token.startsWith('[') || token.startsWith('\\[') || token.startsWith('【')) {
       nodes.push(
         <Fragment key={`cit-${keyCounter++}`}>
           {renderCitationToken(token, sources, `cit-${keyCounter}`)}
@@ -445,6 +461,152 @@ function renderBlocks(markdown: string, sources?: ChatSearchSource[]): ReactNode
   return elements;
 }
 
-export function ChatMarkdown({ content, sources }: { content: string; sources?: ChatSearchSource[] }) {
-  return <div className="text-[14.5px] leading-relaxed break-words">{renderBlocks(content, sources)}</div>;
+const CORRECTED_HEADING_REGEX =
+  /^(?:#{1,4}\s*|\*\*\s*)?(Korrigierte Fassung|Korrigierter Text|Überarbeitete Fassung|Corrected Draft|Corrected Version|Revised Draft)(?:\s*\([^)\n]*\))?\s*:?\s*(?:\*\*)?$/i;
+
+function splitCorrectedDraftSection(markdown: string): {
+  analysis: string;
+  correctedTitle: string;
+  correctedBody: string;
+} | null {
+  const lines = markdown.replace(/\r\n/g, '\n').split('\n');
+  let insideFence = false;
+  let splitIdx = -1;
+  let matchedTitle = '';
+
+  for (let i = 0; i < lines.length; i++) {
+    const trimmed = lines[i].trim();
+    if (trimmed.startsWith('```')) {
+      insideFence = !insideFence;
+      continue;
+    }
+    if (insideFence) continue;
+    const m = trimmed.match(CORRECTED_HEADING_REGEX);
+    if (m) {
+      splitIdx = i;
+      matchedTitle = m[1];
+      break;
+    }
+  }
+
+  if (splitIdx === -1) return null;
+
+  // Trim trailing horizontal rules / blank lines from the research section above
+  const beforeLines = lines.slice(0, splitIdx);
+  while (
+    beforeLines.length > 0 &&
+    (beforeLines[beforeLines.length - 1].trim() === '' ||
+      /^(-{3,}|\*{3,}|_{3,})$/.test(beforeLines[beforeLines.length - 1].trim()))
+  ) {
+    beforeLines.pop();
+  }
+
+  // Unwrap a single outer ``` fence inside the corrected draft if the model wrapped it
+  let bodyText = lines.slice(splitIdx + 1).join('\n').trim();
+  const singleFence = bodyText.match(/^```(?:markdown|md|txt|text)?\n([\s\S]*?)\n```$/i);
+  if (singleFence) {
+    bodyText = singleFence[1].trim();
+  }
+
+  return {
+    analysis: beforeLines.join('\n').trim(),
+    correctedTitle: matchedTitle,
+    correctedBody: bodyText,
+  };
+}
+
+export function ChatMarkdown({
+  content,
+  sources,
+  isStreaming,
+  onSendToEditor,
+  onSendToTranslate,
+}: {
+  content: string;
+  sources?: ChatSearchSource[];
+  isStreaming?: boolean;
+  onSendToEditor?: (text: string) => void;
+  onSendToTranslate?: (text: string) => void;
+}) {
+  const { uiLang } = useUiLang();
+  const isEn = uiLang === 'en';
+  const [copiedDraft, setCopiedDraft] = useState(false);
+
+  const split = splitCorrectedDraftSection(content);
+
+  async function handleCopyDraft(text: string) {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedDraft(true);
+      setTimeout(() => setCopiedDraft(false), 1600);
+    } catch {
+      // ignore clipboard errors
+    }
+  }
+
+  if (!split) {
+    return <div className="text-[14.5px] leading-relaxed break-words">{renderBlocks(content, sources)}</div>;
+  }
+
+  return (
+    <div className="text-[14.5px] leading-relaxed break-words space-y-4">
+      {split.analysis && <div>{renderBlocks(split.analysis, sources)}</div>}
+
+      <div className="rounded-xl border border-neutral-300 dark:border-neutral-700 bg-neutral-50/90 dark:bg-[#0D131E] overflow-hidden shadow-xs">
+        <div className="px-4 py-2.5 border-b border-neutral-200 dark:border-neutral-800 bg-white/90 dark:bg-[#080B10] flex flex-wrap items-center justify-between gap-2">
+          <span className="inline-flex items-center gap-2 text-xs font-semibold tracking-tight text-neutral-900 dark:text-neutral-100">
+            <span className="w-2 h-2 rounded-full bg-emerald-500 shrink-0" />
+            <span>{split.correctedTitle}</span>
+          </span>
+
+          {!isStreaming && split.correctedBody && (
+            <div className="flex flex-wrap items-center gap-1.5 text-neutral-600 dark:text-neutral-300">
+              <button
+                type="button"
+                onClick={() => void handleCopyDraft(split.correctedBody)}
+                className="inline-flex items-center gap-1 px-2 py-1 text-xs rounded border border-neutral-200 dark:border-neutral-800 bg-white dark:bg-[#0B0F17] hover:border-neutral-900 dark:hover:border-neutral-200 hover:text-neutral-950 dark:hover:text-white transition-colors cursor-pointer"
+              >
+                {copiedDraft ? (
+                  <Check className="w-3 h-3 text-emerald-500" />
+                ) : (
+                  <Copy className="w-3 h-3" />
+                )}
+                <span>{copiedDraft ? (isEn ? 'Copied' : 'Kopiert') : isEn ? 'Copy' : 'Kopieren'}</span>
+              </button>
+
+              {onSendToEditor && (
+                <button
+                  type="button"
+                  onClick={() => onSendToEditor(split.correctedBody)}
+                  className="inline-flex items-center gap-1 px-2 py-1 text-xs rounded border border-neutral-200 dark:border-neutral-800 bg-white dark:bg-[#0B0F17] hover:border-neutral-900 dark:hover:border-neutral-200 hover:text-neutral-950 dark:hover:text-white transition-colors cursor-pointer"
+                >
+                  <PenLine className="w-3 h-3" />
+                  <span>{isEn ? 'Open in Editor' : 'In Editor'}</span>
+                </button>
+              )}
+
+              {onSendToTranslate && (
+                <button
+                  type="button"
+                  onClick={() => onSendToTranslate(split.correctedBody)}
+                  className="inline-flex items-center gap-1 px-2 py-1 text-xs rounded border border-neutral-200 dark:border-neutral-800 bg-white dark:bg-[#0B0F17] hover:border-neutral-900 dark:hover:border-neutral-200 hover:text-neutral-950 dark:hover:text-white transition-colors cursor-pointer"
+                >
+                  <Languages className="w-3 h-3" />
+                  <span>{isEn ? 'Translate' : 'Übersetzen'}</span>
+                </button>
+              )}
+            </div>
+          )}
+        </div>
+
+        <div className="px-4 py-3.5 text-neutral-900 dark:text-neutral-100">
+          {split.correctedBody ? (
+            renderBlocks(split.correctedBody, sources)
+          ) : (
+            <p className="text-xs text-neutral-400 italic">…</p>
+          )}
+        </div>
+      </div>
+    </div>
+  );
 }

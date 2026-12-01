@@ -584,8 +584,6 @@ export function ChatWorkspace({
       updateAssistantPlaceholder({});
     }
 
-    let finalSessionSnapshot = baseSession;
-
     try {
       const result = await streamChatRequest({
         messages: conversationMessages,
@@ -612,55 +610,51 @@ export function ChatWorkspace({
         return;
       }
 
-      setSessions((prev) => {
-        const updated = prev.map((s) => {
-          if (s.id !== baseSession.id) return s;
-          const nextSess: ChatSession = {
-            ...s,
-            updatedAt: new Date().toISOString(),
-            messages: s.messages.map((m) => {
-              if (m.id !== targetAssistantMsgId) return m;
-              if (m.versions && m.versions.length > 0) {
-                const idx = m.versions.length - 1;
-                const nextVersions = m.versions.map((v, i) =>
-                  i === idx
-                    ? {
-                        ...v,
-                        content: result.text,
-                        reasoning: result.reasoning || undefined,
-                        model: status.model,
-                        sources: liveSources,
-                      }
-                    : v
-                );
-                return {
-                  ...m,
-                  content: result.text,
-                  reasoning: result.reasoning || undefined,
-                  model: status.model,
-                  sources: liveSources,
-                  searchQuery: searchQueryUsed,
-                  versions: nextVersions,
-                  activeVersionIndex: idx,
-                };
-              }
-              return {
-                ...m,
-                content: result.text,
-                reasoning: result.reasoning || undefined,
-                model: status.model,
-                sources: liveSources,
-                searchQuery: searchQueryUsed,
-              };
-            }),
+      const completedSession: ChatSession = {
+        ...baseSession,
+        updatedAt: new Date().toISOString(),
+        messages: baseSession.messages.map((m) => {
+          if (m.id !== targetAssistantMsgId) return m;
+          if (m.versions && m.versions.length > 0) {
+            const idx = m.versions.length - 1;
+            const nextVersions = m.versions.map((v, i) =>
+              i === idx
+                ? {
+                    ...v,
+                    content: result.text,
+                    reasoning: result.reasoning || undefined,
+                    model: status.model,
+                    sources: liveSources ?? v.sources,
+                  }
+                : v
+            );
+            return {
+              ...m,
+              content: result.text,
+              reasoning: result.reasoning || undefined,
+              model: status.model,
+              sources: liveSources ?? m.sources,
+              searchQuery: searchQueryUsed ?? m.searchQuery,
+              versions: nextVersions,
+              activeVersionIndex: idx,
+            };
+          }
+          return {
+            ...m,
+            content: result.text,
+            reasoning: result.reasoning || undefined,
+            model: status.model,
+            sources: liveSources ?? m.sources,
+            searchQuery: searchQueryUsed ?? m.searchQuery,
           };
-          finalSessionSnapshot = nextSess;
-          return nextSess;
-        });
-        return updated;
-      });
+        }),
+      };
 
-      await saveChatSession(finalSessionSnapshot);
+      setSessions((prev) =>
+        prev.map((s) => (s.id === baseSession.id ? completedSession : s))
+      );
+
+      await saveChatSession(completedSession);
     } catch (err) {
       if (!controller.signal.aborted) {
         setChatError(err instanceof Error ? err.message : 'Streaming fehlgeschlagen.');
@@ -1420,6 +1414,19 @@ export function ChatWorkspace({
 
                   // Assistant turn
                   const eff = getEffectiveAssistantState(msg);
+                  let effectiveSources = eff.sources;
+                  if (!effectiveSources || effectiveSources.length === 0) {
+                    for (let p = idx - 1; p >= 0; p--) {
+                      const prevMsg = activeSession.messages[p];
+                      if (prevMsg.role === 'assistant') {
+                        const prevEff = getEffectiveAssistantState(prevMsg);
+                        if (prevEff.sources && prevEff.sources.length > 0) {
+                          effectiveSources = prevEff.sources;
+                          break;
+                        }
+                      }
+                    }
+                  }
                   const isCurrentlyStreamingMsg =
                     isStreaming && streamingSessionId === activeSession.id && idx === activeSession.messages.length - 1;
                   const reasoningCollapsed = Boolean(collapsedReasoning[msg.id]);
@@ -1550,7 +1557,13 @@ export function ChatWorkspace({
                           </span>
                         </div>
                       ) : (
-                        <ChatMarkdown content={eff.content} sources={eff.sources} />
+                        <ChatMarkdown
+                          content={eff.content}
+                          sources={effectiveSources}
+                          isStreaming={isCurrentlyStreamingMsg}
+                          onSendToEditor={onSendToEditor}
+                          onSendToTranslate={onSendToTranslate}
+                        />
                       )}
 
                       {/* Assistant Action & Branching Bar */}
