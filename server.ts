@@ -3165,6 +3165,71 @@ async function startServer() {
     }
   });
 
+  app.post('/api/search-queries', async (req: Request, res: Response) => {
+    const bodyProvider = isValidProviderId((req.body as { provider?: unknown })?.provider)
+      ? ((req.body as { provider: ApiProviderId }).provider)
+      : undefined;
+    const auth = resolveOpenRouterAuth(req, bodyProvider);
+    const def = getProviderDefinition(auth.provider);
+    if (!auth.apiKey && !def.optionalKey) {
+      res.status(401).json({ error: `Kein ${def.name} API-Schlüssel hinterlegt.` });
+      return;
+    }
+
+    const { text, model: requestedModel } = req.body as { text?: string; model?: string };
+    const cleanText = typeof text === 'string' ? text.trim().slice(0, 16000) : '';
+    if (!cleanText) {
+      res.status(400).json({ error: 'Text fehlt.' });
+      return;
+    }
+
+    const targetModel =
+      typeof requestedModel === 'string' && requestedModel.trim().length > 0
+        ? requestedModel.trim()
+        : auth.model;
+
+    const systemPrompt = [
+      'Du extrahierst für einen Journalisten-Faktencheck maximal 4 präzise Web-Suchanfragen aus dem gegebenen Text.',
+      'Decke die wichtigsten überprüfbaren Einzelaussagen ab (Namen, Ämter/Titel, Daten, Zahlen/Statistiken, Zitate, Ereignisse).',
+      'Jede Suchanfrage soll kurz, schlagwortbasiert (3–8 Wörter) und direkt suchmaschinen-tauglich sein.',
+      'Antworte ausschließlich als gültiges JSON ohne Markdown: {"queries":["...","..."]}.',
+    ].join('\n');
+
+    try {
+      const appUrl = process.env.APP_URL || `${req.protocol}://${req.get('host') || 'localhost:3000'}`;
+      const { upstream, protocol } = await fetchProviderChatWithRetry({
+        provider: auth.provider,
+        customBaseUrl: auth.customBaseUrl,
+        apiKey: auth.apiKey,
+        appUrl,
+        model: targetModel,
+        temperature: 0,
+        system: systemPrompt,
+        messages: [{ role: 'user', content: cleanText }],
+        stream: false,
+        enforceZdr: auth.enforceZdr,
+        maxRetries: 1,
+      });
+      if (!upstream.ok) {
+        res.status(502).json({ queries: [] });
+        return;
+      }
+      const json = await upstream.json();
+      const raw = extractTextFromNonStreamingResponse(protocol, json);
+      const cleaned = raw.replace(/^```json\s*/i, '').replace(/```$/i, '').trim();
+      const parsed = JSON.parse(cleaned) as { queries?: unknown };
+      const queries = Array.isArray(parsed.queries)
+        ? parsed.queries
+            .filter((q): q is string => typeof q === 'string' && q.trim().length > 2)
+            .map((q) => q.trim().slice(0, 160))
+            .slice(0, 4)
+        : [];
+      res.json({ queries });
+    } catch {
+      res.json({ queries: [] });
+    }
+  });
+
   app.post('/api/chat', async (req: Request, res: Response) => {
     const bodyProvider = isValidProviderId((req.body as { provider?: unknown })?.provider)
       ? ((req.body as { provider: ApiProviderId }).provider)
@@ -3240,7 +3305,12 @@ async function startServer() {
       systemParts.push(systemPrompt.trim().slice(0, 4000));
     } else {
       systemParts.push(
-        'Du bist ein präziser, hilfreicher KI-Assistent in üxz Write & Translate. Antworte klar, strukturiert in Markdown und direkt in der Sprache des Nutzers.'
+        [
+          'Du bist ein präzises Recherche-, Faktenprüfungs- und Korrekturwerkzeug für Journalistinnen und Journalisten in üxz Write & Translate. Antworte klar strukturiert in Markdown und direkt in der Sprache des Nutzers.',
+          'Wenn ein Artikel, Absatz oder Textentwurf eingefügt wird (insbesondere mit der Frage, ob er so stimmt, oder zur Prüfung):',
+          '1. **Faktenprüfung nach Einzelelementen**: Zerlege den Text in einzelne überprüfbare Aussagen (Namen, Funktionen/Ämter, Daten/Zeiträume, Zahlen/Statistiken, Zitate, Orte, Institutionen, Ereignisse). Prüfe jedes Element systematisch anhand der mitgelieferten Live-Websuche-Ergebnisse (sofern aktiv) und kennzeichne klar: **Bestätigt**, **Korrektur nötig** oder **Nicht verifizierbar** (behaupte niemals, etwas geprüft zu haben, das nicht durch Quellen belegt ist). Zitiere Belege immer einzeln direkt am jeweiligen Punkt als [1], [2] usw. (vermeide Sammelbereiche wie [1]–[5]).',
+          '2. **Korrigierte Fassung im Stil des Autors**: Liefere im Anschluss standardmäßig eine vollständig korrigierte Fassung des ursprünglich eingefügten Textes. Bewahre dabei ausdrücklich Duktus, Tonalität, Rhythmus und Erzählstimme des Autors — behebe darin ausschließlich belegte Faktenfehler sowie Rechtschreibung, Grammatik, Zeichensetzung und offensichtliche Unschärfen behutsam, ohne den Text in generischen KI-Stil umzuschreiben.',
+        ].join('\n\n')
       );
     }
     if (applyPreferences) {
@@ -3257,7 +3327,7 @@ async function startServer() {
           ? webSearch.provider.trim().slice(0, 60)
           : 'Web Search';
       systemParts.push(
-        `Live-Websuche (${providerLabel}) ist für diese Unterhaltung AKTIV (heutiges Datum: ${today}). Echtzeit-Suchergebnisse aus dem Internet werden automatisch direkt mit der Nutzeranfrage mitgeliefert. Nutze diese Live-Ergebnisse mit Quellenangaben ([1], [2]…) und behaupte NIEMALS, du hättest keinen Zugriff auf das Internet oder aktuelle Informationen.`
+        `Live-Websuche (${providerLabel}) ist für diese Unterhaltung AKTIV (heutiges Datum: ${today}). Echtzeit-Suchergebnisse aus dem Internet werden automatisch direkt mit der Nutzeranfrage mitgeliefert. Nutze diese Live-Ergebnisse konsequent für die Einzelprüfung, zitiere Quellen immer einzeln als [1], [2] usw. (keine Bereiche wie [1]–[5]) und behaupte NIEMALS, du hättest keinen Zugriff auf das Internet oder aktuelle Informationen.`
       );
     }
 

@@ -34,6 +34,7 @@ import {
   clearChatSessions,
   deleteChatSession,
   executeWebSearch,
+  extractFactCheckQueries,
   fetchChatSessions,
   saveChatSession,
   streamChatRequest,
@@ -252,7 +253,7 @@ export function ChatWorkspace({
     () => [
       {
         id: 'default',
-        label: isEn ? 'Balanced Assistant' : 'Allround-Assistent',
+        label: isEn ? 'Journalist: Fact-Check & Edit' : 'Journalist: Recherche & Lektorat',
         prompt: '',
       },
       {
@@ -456,29 +457,59 @@ export function ChatWorkspace({
     const searchProviderLabel = searchDef?.name || status.search?.provider || 'Web Search';
     const webSearchActive = Boolean(webSearchEnabled && status.search?.configured);
 
-    if (webSearchActive && latestUserMsg) {
-      const candidateQuery = latestUserMsg.content.trim().slice(0, 220);
-      if (candidateQuery) {
-        setSearchingWeb(true);
-        searchQueryUsed = candidateQuery;
-        const searchRes = await executeWebSearch(searchQueryUsed, 5, controller.signal);
+    if (webSearchActive && latestUserMsg && latestUserMsg.content.trim().length > 0) {
+      setSearchingWeb(true);
+      const queries = await extractFactCheckQueries({
+        text: latestUserMsg.content,
+        model: status.model,
+        signal: controller.signal,
+      });
+      if (controller.signal.aborted) {
         setSearchingWeb(false);
-        if (controller.signal.aborted) {
-          setIsStreaming(false);
-          setStreamingSessionId(null);
-          return;
-        }
-        if (!searchRes.ok) {
-          setChatError(searchRes.error);
-          setIsStreaming(false);
-          setStreamingSessionId(null);
-          if (searchRes.notConfigured) {
-            onOpenSettings('search');
-          }
-          return;
-        }
-        liveSources = searchRes.sources;
+        setIsStreaming(false);
+        setStreamingSessionId(null);
+        return;
       }
+
+      const activeQueries = (queries.length > 0 ? queries : [latestUserMsg.content.trim().slice(0, 220)]).slice(0, 4);
+      searchQueryUsed = activeQueries.join(' · ');
+      const perQueryMax = activeQueries.length > 1 ? 4 : 5;
+
+      const results = await Promise.all(
+        activeQueries.map((q) => executeWebSearch(q, perQueryMax, controller.signal))
+      );
+      setSearchingWeb(false);
+      if (controller.signal.aborted) {
+        setIsStreaming(false);
+        setStreamingSessionId(null);
+        return;
+      }
+
+      const okResults = results.filter((r): r is Extract<(typeof results)[number], { ok: true }> => r.ok);
+      if (okResults.length === 0) {
+        const firstErr = results.find((r): r is Extract<(typeof results)[number], { ok: false }> => !r.ok);
+        setChatError(firstErr?.error || 'Websuche fehlgeschlagen.');
+        setIsStreaming(false);
+        setStreamingSessionId(null);
+        if (firstErr?.notConfigured) {
+          onOpenSettings('search');
+        }
+        return;
+      }
+
+      const seenUrls = new Set<string>();
+      const merged: ChatSearchSource[] = [];
+      for (const r of okResults) {
+        for (const src of r.sources) {
+          const normUrl = src.url.replace(/#.*$/, '');
+          if (seenUrls.has(normUrl)) continue;
+          seenUrls.add(normUrl);
+          merged.push(src);
+          if (merged.length >= 8) break;
+        }
+        if (merged.length >= 8) break;
+      }
+      liveSources = merged;
     }
 
     // Build payload history up to the last user message
@@ -1519,7 +1550,7 @@ export function ChatWorkspace({
                           </span>
                         </div>
                       ) : (
-                        <ChatMarkdown content={eff.content} />
+                        <ChatMarkdown content={eff.content} sources={eff.sources} />
                       )}
 
                       {/* Assistant Action & Branching Bar */}

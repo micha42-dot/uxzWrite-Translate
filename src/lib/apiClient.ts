@@ -2184,6 +2184,182 @@ export async function streamRewriteRequest(params: {
   return { ok: false, error: 'Anfrage-Limit überschritten. Bitte kurz warten.', isRateLimit: true };
 }
 
+function getDefaultChatSystemPrompt(): string {
+  if (isEnglishUi()) {
+    return [
+      'You are a precise research, fact-checking, and copy-editing tool for journalists inside üxz Write & Translate. Reply clearly in structured Markdown and match the user language.',
+      'Whenever an article, draft, or passage is pasted (especially asking whether it is accurate or requesting review):',
+      '1. **Claim-by-Claim Fact-Check**: Break the text down into individual verifiable elements (names, roles/titles, dates/timelines, figures/statistics, quotes, places, institutions, events). Check each claim systematically against the attached live web search results (when active) and label each clearly as **Verified**, **Correction needed**, or **Unverified** (never claim to have verified anything unsupported by sources). Cite sources individually right beside each item as [1], [2], etc. (avoid grouped ranges like [1]–[5]).',
+      '2. **Style-Preserving Corrected Draft**: By default, follow up with a complete corrected version of the originally pasted text. Strictly preserve the author’s original voice, tone, cadence, and writing style — fix only verified factual errors, spelling, grammar, punctuation, and minor clarity issues without flattening it into generic AI prose.',
+    ].join('\n\n');
+  }
+  return [
+    'Du bist ein präzises Recherche-, Faktenprüfungs- und Korrekturwerkzeug für Journalistinnen und Journalisten in üxz Write & Translate. Antworte klar strukturiert in Markdown und direkt in der Sprache des Nutzers.',
+    'Wenn ein Artikel, Absatz oder Textentwurf eingefügt wird (insbesondere mit der Frage, ob er so stimmt, oder zur Prüfung):',
+    '1. **Faktenprüfung nach Einzelelementen**: Zerlege den Text in einzelne überprüfbare Aussagen (Namen, Funktionen/Ämter, Daten/Zeiträume, Zahlen/Statistiken, Zitate, Orte, Institutionen, Ereignisse). Prüfe jedes Element systematisch anhand der mitgelieferten Live-Websuche-Ergebnisse (sofern aktiv) und kennzeichne klar: **Bestätigt**, **Korrektur nötig** oder **Nicht verifizierbar** (behaupte niemals, etwas geprüft zu haben, das nicht durch Quellen belegt ist). Zitiere Belege immer einzeln direkt am jeweiligen Punkt als [1], [2] usw. (keine Sammelbereiche wie [1]–[5]).',
+    '2. **Korrigierte Fassung im Stil des Autors**: Liefere im Anschluss standardmäßig eine vollständig korrigierte Fassung des ursprünglich eingefügten Textes. Bewahre dabei ausdrücklich Duktus, Tonalität, Rhythmus und Erzählstimme des Autors — behebe darin ausschließlich belegte Faktenfehler sowie Rechtschreibung, Grammatik, Zeichensetzung und offensichtliche Unschärfen behutsam, ohne den Text in generischen KI-Stil umzuschreiben.',
+  ].join('\n\n');
+}
+
+function buildFallbackSearchQueries(rawText: string): string[] {
+  const cleaned = rawText
+    .replace(/^(stimmt\s+(dieser|der|das)\s+(artikel|text|entwurf)?\s*\??[:\-–]?|check\s+this\s*:?)/i, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!cleaned) return [];
+  if (cleaned.length <= 140) return [cleaned];
+  const sentences = cleaned
+    .split(/(?<=[.!?])\s+/)
+    .map((s) => s.trim())
+    .filter((s) => s.length >= 18);
+  if (sentences.length === 0) return [cleaned.slice(0, 140)];
+  return sentences.slice(0, 3).map((s) => s.slice(0, 140));
+}
+
+export async function extractFactCheckQueries(params: {
+  text: string;
+  model: string;
+  signal?: AbortSignal;
+}): Promise<string[]> {
+  const trimmed = params.text.trim();
+  if (!trimmed) return [];
+  if (trimmed.length <= 140 && !trimmed.includes('\n')) {
+    return [trimmed];
+  }
+
+  const snippet = trimmed.slice(0, 16000);
+  const activeProvider = memoryProvider;
+  const def = getProviderDefinition(activeProvider);
+
+  const systemPrompt = [
+    'Du extrahierst für einen Journalisten-Faktencheck maximal 4 präzise Web-Suchanfragen aus dem gegebenen Text.',
+    'Decke die wichtigsten überprüfbaren Einzelaussagen ab (Namen, Ämter/Titel, Daten, Zahlen/Statistiken, Zitate, Ereignisse).',
+    'Jede Suchanfrage soll kurz, schlagwortbasiert (3–8 Wörter) und direkt suchmaschinen-tauglich sein.',
+    'Antworte ausschließlich als gültiges JSON ohne Markdown: {"queries":["...","..."]}.',
+  ].join('\n');
+
+  try {
+    if (isSupabaseConfigured()) {
+      const res = await invokeSupabaseProxy(
+        {
+          action: 'llm',
+          provider: activeProvider,
+          model: params.model,
+          stream: false,
+          temperature: 0,
+          system: systemPrompt,
+          messages: [{ role: 'user', content: snippet }],
+          enforceZdr: memoryEnforceZdr,
+        },
+        params.signal
+      );
+      if (res.ok) {
+        const raw = extractTextFromStaticJson(def.protocol, res.data);
+        const cleaned = raw.replace(/^```json\s*/i, '').replace(/```$/i, '').trim();
+        const parsed = JSON.parse(cleaned) as { queries?: unknown };
+        if (Array.isArray(parsed.queries)) {
+          const queries = parsed.queries
+            .filter((q): q is string => typeof q === 'string' && q.trim().length > 2)
+            .map((q) => q.trim().slice(0, 160))
+            .slice(0, 4);
+          if (queries.length > 0) return queries;
+        }
+      }
+      return buildFallbackSearchQueries(trimmed);
+    }
+
+    const hasBackend = await detectBackend();
+    if (hasBackend) {
+      const res = await fetch('./api/search-queries', {
+        method: 'POST',
+        signal: params.signal,
+        headers: {
+          'Content-Type': 'application/json',
+          ...getBackendFallbackHeaders(activeProvider),
+        },
+        body: JSON.stringify({ provider: activeProvider, model: params.model, text: snippet }),
+      });
+      if (res.ok) {
+        const data = (await res.json()) as { queries?: unknown };
+        if (Array.isArray(data.queries)) {
+          const queries = data.queries
+            .filter((q): q is string => typeof q === 'string' && q.trim().length > 2)
+            .map((q) => q.trim().slice(0, 160))
+            .slice(0, 4);
+          if (queries.length > 0) return queries;
+        }
+      }
+      return buildFallbackSearchQueries(trimmed);
+    }
+
+    // Static BYOK mode
+    const activeKey = getActiveApiKey(activeProvider);
+    if (!activeKey && !def.optionalKey) return buildFallbackSearchQueries(trimmed);
+    const targetModel = params.model || getActiveModelForProvider(activeProvider);
+    const baseUrl = getActiveBaseUrl(activeProvider);
+    let upstream: Response;
+
+    if (def.protocol === 'anthropic') {
+      upstream = await fetch(`${baseUrl}/messages`, {
+        method: 'POST',
+        signal: params.signal,
+        headers: {
+          'x-api-key': activeKey,
+          'anthropic-version': '2023-06-01',
+          'anthropic-dangerous-direct-browser-access': 'true',
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({
+          model: targetModel,
+          max_tokens: 512,
+          stream: false,
+          temperature: 0,
+          system: systemPrompt,
+          messages: [{ role: 'user', content: snippet }],
+        }),
+      });
+    } else {
+      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+      if (activeKey) headers['Authorization'] = `Bearer ${activeKey}`;
+      if (activeProvider === 'openrouter') {
+        headers['HTTP-Referer'] = getReferer();
+        headers['X-Title'] = 'uxz Write & Translate';
+      }
+      upstream = await fetch(`${baseUrl}/chat/completions`, {
+        method: 'POST',
+        signal: params.signal,
+        headers,
+        body: JSON.stringify({
+          model: targetModel,
+          temperature: 0,
+          messages: [
+            { role: 'system', content: systemPrompt },
+            { role: 'user', content: snippet },
+          ],
+        }),
+      });
+    }
+
+    if (upstream.ok) {
+      const json = await upstream.json();
+      const raw = extractTextFromStaticJson(def.protocol, json);
+      const cleaned = raw.replace(/^```json\s*/i, '').replace(/```$/i, '').trim();
+      const parsed = JSON.parse(cleaned) as { queries?: unknown };
+      if (Array.isArray(parsed.queries)) {
+        const queries = parsed.queries
+          .filter((q): q is string => typeof q === 'string' && q.trim().length > 2)
+          .map((q) => q.trim().slice(0, 160))
+          .slice(0, 4);
+        if (queries.length > 0) return queries;
+      }
+    }
+  } catch {
+    // Fall back gracefully to heuristic extraction
+  }
+
+  return buildFallbackSearchQueries(trimmed);
+}
+
 export async function streamChatRequest(params: {
   messages: Array<{ role: 'user' | 'assistant'; content: string }>;
   systemPrompt?: string;
@@ -2209,10 +2385,7 @@ export async function streamChatRequest(params: {
     const supabaseActive = isSupabaseConfigured();
     const activePreferences = params.preferences ?? memoryPreferences;
     const supabaseSystemParts: string[] = [
-      params.systemPrompt?.trim() ||
-        (isEnglishUi()
-          ? 'You are a precise, helpful AI assistant inside üxz Write & Translate. Reply clearly in Markdown and match the user language.'
-          : 'Du bist ein präziser, hilfreicher KI-Assistent in üxz Write & Translate. Antworte klar, strukturiert in Markdown und direkt in der Sprache des Nutzers.'),
+      params.systemPrompt?.trim() || getDefaultChatSystemPrompt(),
     ];
     if (params.applyPreferences ?? true) {
       const block = buildGlossaryAndRulesPromptBlock(activePreferences);
@@ -2223,8 +2396,8 @@ export async function streamChatRequest(params: {
       const providerLabel = params.webSearch.provider?.trim() || 'Web Search';
       supabaseSystemParts.push(
         isEnglishUi()
-          ? `Live Web Search (${providerLabel}) is ACTIVE for this conversation (today's date: ${today}). Real-time search results from the internet are automatically retrieved and attached to the user's message. Answer directly using those live sources with inline citations ([1], [2]…) and NEVER claim you lack internet or web access.`
-          : `Live-Websuche (${providerLabel}) ist für diese Unterhaltung AKTIV (heutiges Datum: ${today}). Echtzeit-Suchergebnisse aus dem Internet werden automatisch direkt mit der Nutzeranfrage mitgeliefert. Nutze diese Live-Ergebnisse mit Quellenangaben ([1], [2]…) und behaupte NIEMALS, du hättest keinen Zugriff auf das Internet oder aktuelle Informationen.`
+          ? `Live Web Search (${providerLabel}) is ACTIVE for this conversation (today's date: ${today}). Real-time search results from the internet are automatically retrieved and attached to the user's message. Use these live sources systematically, cite each source individually as [1], [2], etc. (never ranges like [1]–[5]), and NEVER claim you lack internet or web access.`
+          : `Live-Websuche (${providerLabel}) ist für diese Unterhaltung AKTIV (heutiges Datum: ${today}). Echtzeit-Suchergebnisse aus dem Internet werden automatisch direkt mit der Nutzeranfrage mitgeliefert. Nutze diese Live-Ergebnisse konsequent für die Einzelprüfung, zitiere Quellen immer einzeln als [1], [2] usw. (keine Bereiche wie [1]–[5]) und behaupte NIEMALS, du hättest keinen Zugriff auf das Internet oder aktuelle Informationen.`
       );
     }
 
@@ -2406,10 +2579,7 @@ export async function streamChatRequest(params: {
 
   const activePreferences = params.preferences ?? memoryPreferences;
   const systemParts: string[] = [
-    params.systemPrompt?.trim() ||
-      (isEnglishUi()
-        ? 'You are a precise, helpful AI assistant inside üxz Write & Translate. Reply clearly in Markdown and match the user language.'
-        : 'Du bist ein präziser, hilfreicher KI-Assistent in üxz Write & Translate. Antworte klar, strukturiert in Markdown und direkt in der Sprache des Nutzers.'),
+    params.systemPrompt?.trim() || getDefaultChatSystemPrompt(),
   ];
   if (params.applyPreferences ?? true) {
     const customBlock = buildGlossaryAndRulesPromptBlock(activePreferences);
@@ -2420,8 +2590,8 @@ export async function streamChatRequest(params: {
     const providerLabel = params.webSearch.provider?.trim() || 'Web Search';
     systemParts.push(
       isEnglishUi()
-        ? `Live Web Search (${providerLabel}) is ACTIVE for this conversation (today's date: ${today}). Real-time search results from the internet are automatically retrieved and attached to the user's message. Answer directly using those live sources with inline citations ([1], [2]…) and NEVER claim you lack internet or web access.`
-        : `Live-Websuche (${providerLabel}) ist für diese Unterhaltung AKTIV (heutiges Datum: ${today}). Echtzeit-Suchergebnisse aus dem Internet werden automatisch direkt mit der Nutzeranfrage mitgeliefert. Nutze diese Live-Ergebnisse mit Quellenangaben ([1], [2]…) und behaupte NIEMALS, du hättest keinen Zugriff auf das Internet oder aktuelle Informationen.`
+        ? `Live Web Search (${providerLabel}) is ACTIVE for this conversation (today's date: ${today}). Real-time search results from the internet are automatically retrieved and attached to the user's message. Use these live sources systematically, cite each source individually as [1], [2], etc. (never ranges like [1]–[5]), and NEVER claim you lack internet or web access.`
+        : `Live-Websuche (${providerLabel}) ist für diese Unterhaltung AKTIV (heutiges Datum: ${today}). Echtzeit-Suchergebnisse aus dem Internet werden automatisch direkt mit der Nutzeranfrage mitgeliefert. Nutze diese Live-Ergebnisse konsequent für die Einzelprüfung, zitiere Quellen immer einzeln als [1], [2] usw. (keine Bereiche wie [1]–[5]) und behaupte NIEMALS, du hättest keinen Zugriff auf das Internet oder aktuelle Informationen.`
     );
   }
   const systemText = systemParts.join('\n\n');

@@ -2,6 +2,7 @@ import { Fragment, useState } from 'react';
 import type { ReactNode } from 'react';
 import { Check, Copy } from 'lucide-react';
 import { useUiLang } from '../lib/i18n';
+import type { ChatSearchSource } from '../types';
 
 function sanitizeExternalHref(rawUrl: string): string | null {
   try {
@@ -13,6 +14,92 @@ function sanitizeExternalHref(rawUrl: string): string | null {
   } catch {
     return null;
   }
+}
+
+function getSourceHost(rawUrl: string): string {
+  try {
+    return new URL(rawUrl).hostname.replace(/^www\./, '');
+  } catch {
+    return rawUrl;
+  }
+}
+
+function expandCitationNumbers(token: string): number[] | null {
+  // Handle "[1]–[5]" or "[1]-[5]"
+  const bracketRange = token.match(/^\[(\d+)\]\s*[–-]\s*\[(\d+)\]$/);
+  if (bracketRange) {
+    const start = Number(bracketRange[1]);
+    const end = Number(bracketRange[2]);
+    if (end >= start && end - start <= 10) {
+      return Array.from({ length: end - start + 1 }, (_, i) => start + i);
+    }
+    return [start, end];
+  }
+
+  // Handle "[1]", "[1, 3]", "[1–5]", "[1, 3–5]"
+  const inner = token.slice(1, -1).trim();
+  const segments = inner.split(/\s*,\s*/);
+  const nums: number[] = [];
+  for (const seg of segments) {
+    const dash = seg.match(/^(\d+)\s*[–-]\s*(\d+)$/);
+    if (dash) {
+      const start = Number(dash[1]);
+      const end = Number(dash[2]);
+      if (end >= start && end - start <= 10) {
+        for (let n = start; n <= end; n++) nums.push(n);
+      } else {
+        nums.push(start, end);
+      }
+    } else if (/^\d+$/.test(seg)) {
+      nums.push(Number(seg));
+    } else {
+      return null;
+    }
+  }
+  return nums.length > 0 ? nums : null;
+}
+
+function renderCitationToken(token: string, sources: ChatSearchSource[] | undefined, keyPrefix: string): ReactNode {
+  if (!sources || sources.length === 0) return token;
+  const nums = expandCitationNumbers(token);
+  if (!nums) return token;
+
+  // Verify at least one referenced number maps to a valid external source
+  const hasAnyValid = nums.some((n) => {
+    const src = sources[n - 1];
+    return Boolean(src && sanitizeExternalHref(src.url));
+  });
+  if (!hasAnyValid) return token;
+
+  return (
+    <span className="inline-flex flex-wrap items-baseline gap-0.5 mx-0.5 align-baseline">
+      {nums.map((n, idx) => {
+        const src = sources[n - 1];
+        const safeHref = src ? sanitizeExternalHref(src.url) : null;
+        if (!safeHref || !src) {
+          return (
+            <span key={`${keyPrefix}-${idx}`} className="text-[11px] font-mono text-neutral-500">
+              [{n}]
+            </span>
+          );
+        }
+        const host = getSourceHost(safeHref);
+        return (
+          <a
+            key={`${keyPrefix}-${idx}`}
+            href={safeHref}
+            target="_blank"
+            rel="noopener noreferrer"
+            title={`${src.title} (${host})`}
+            aria-label={`Quelle ${n}: ${src.title}`}
+            className="inline-flex items-center px-1 py-0 rounded bg-neutral-100 dark:bg-neutral-800/90 border border-neutral-300/80 dark:border-neutral-700 text-[11px] font-mono font-semibold text-neutral-800 dark:text-neutral-200 hover:bg-neutral-950 hover:text-white dark:hover:bg-white dark:hover:text-neutral-950 hover:border-neutral-950 dark:hover:border-white transition-colors no-underline"
+          >
+            [{n}]
+          </a>
+        );
+      })}
+    </span>
+  );
 }
 
 function CodeBlock({ language, code }: { language: string; code: string }) {
@@ -59,10 +146,10 @@ function CodeBlock({ language, code }: { language: string; code: string }) {
   );
 }
 
-function renderInline(text: string): ReactNode[] {
-  // Tokenize inline code, bold, italic, strikethrough, and markdown links safely
+function renderInline(text: string, sources?: ChatSearchSource[]): ReactNode[] {
+  // Tokenize inline code, bold, italic, strikethrough, markdown links, and numeric source citations
   const tokenRegex =
-    /(`[^`\n]+`|\*\*[^*\n]+?\*\*|__[^_\n]+?__|~~[^~\n]+?~~|\*[^*\n]+?\*|\[([^\]\n]+)\]\(([^)\s]+)\))/g;
+    /(`[^`\n]+`|\*\*[^*\n]+?\*\*|__[^_\n]+?__|~~[^~\n]+?~~|\*[^*\n]+?\*|\[([^\]\n]+)\]\(([^)\s]+)\)|\[\d+\]\s*[–-]\s*\[\d+\]|\[\d+(?:\s*[,–-]\s*\d+)*\])/g;
   const nodes: ReactNode[] = [];
   let lastIndex = 0;
   let keyCounter = 0;
@@ -89,19 +176,19 @@ function renderInline(text: string): ReactNode[] {
     ) {
       nodes.push(
         <strong key={`b-${keyCounter++}`} className="font-semibold text-neutral-950 dark:text-white">
-          {renderInline(token.slice(2, -2))}
+          {renderInline(token.slice(2, -2), sources)}
         </strong>
       );
     } else if (token.startsWith('~~') && token.endsWith('~~')) {
       nodes.push(
         <del key={`s-${keyCounter++}`} className="line-through text-neutral-500 dark:text-neutral-400">
-          {renderInline(token.slice(2, -2))}
+          {renderInline(token.slice(2, -2), sources)}
         </del>
       );
     } else if (token.startsWith('*') && token.endsWith('*')) {
       nodes.push(
         <em key={`i-${keyCounter++}`} className="italic">
-          {renderInline(token.slice(1, -1))}
+          {renderInline(token.slice(1, -1), sources)}
         </em>
       );
     } else if (token.startsWith('[') && match[2] !== undefined && match[3] !== undefined) {
@@ -121,6 +208,12 @@ function renderInline(text: string): ReactNode[] {
       } else {
         nodes.push(<Fragment key={`a-${keyCounter++}`}>{match[2]}</Fragment>);
       }
+    } else if (token.startsWith('[')) {
+      nodes.push(
+        <Fragment key={`cit-${keyCounter++}`}>
+          {renderCitationToken(token, sources, `cit-${keyCounter}`)}
+        </Fragment>
+      );
     }
 
     lastIndex = idx + token.length;
@@ -144,7 +237,7 @@ function splitTableCells(line: string): string[] {
   return trimmed.split('|').map((c) => c.trim());
 }
 
-function renderBlocks(markdown: string): ReactNode[] {
+function renderBlocks(markdown: string, sources?: ChatSearchSource[]): ReactNode[] {
   const lines = markdown.replace(/\r\n/g, '\n').split('\n');
   const elements: ReactNode[] = [];
   let i = 0;
@@ -186,7 +279,7 @@ function renderBlocks(markdown: string): ReactNode[] {
     const headingMatch = trimmed.match(/^(#{1,4})\s+(.+)$/);
     if (headingMatch) {
       const level = headingMatch[1].length;
-      const content = renderInline(headingMatch[2]);
+      const content = renderInline(headingMatch[2], sources);
       if (level === 1) {
         elements.push(
           <h1 key={`h-${keyCounter++}`} className="mt-4 mb-2 text-lg font-semibold text-neutral-950 dark:text-white">
@@ -229,7 +322,7 @@ function renderBlocks(markdown: string): ReactNode[] {
               <tr>
                 {headers.map((h, idx) => (
                   <th key={idx} className="px-3 py-2 font-semibold text-neutral-900 dark:text-neutral-100">
-                    {renderInline(h)}
+                    {renderInline(h, sources)}
                   </th>
                 ))}
               </tr>
@@ -239,7 +332,7 @@ function renderBlocks(markdown: string): ReactNode[] {
                 <tr key={rIdx} className="hover:bg-neutral-50/70 dark:hover:bg-neutral-900/30">
                   {headers.map((_, cIdx) => (
                     <td key={cIdx} className="px-3 py-2 text-neutral-700 dark:text-neutral-300 align-top">
-                      {renderInline(row[cIdx] ?? '')}
+                      {renderInline(row[cIdx] ?? '', sources)}
                     </td>
                   ))}
                 </tr>
@@ -264,7 +357,7 @@ function renderBlocks(markdown: string): ReactNode[] {
           className="my-3 px-3.5 py-2.5 rounded-md border border-neutral-200 dark:border-neutral-800 bg-neutral-50/80 dark:bg-neutral-900/50 text-neutral-700 dark:text-neutral-300 text-sm space-y-1"
         >
           {quoteLines.map((ql, idx) => (
-            <p key={idx}>{renderInline(ql)}</p>
+            <p key={idx}>{renderInline(ql, sources)}</p>
           ))}
         </blockquote>
       );
@@ -296,7 +389,7 @@ function renderBlocks(markdown: string): ReactNode[] {
                   className="mt-1 rounded border-neutral-300 dark:border-neutral-700 accent-neutral-900 dark:accent-white"
                 />
               )}
-              <span>{renderInline(item.text)}</span>
+              <span>{renderInline(item.text, sources)}</span>
             </li>
           ))}
         </ul>
@@ -314,7 +407,7 @@ function renderBlocks(markdown: string): ReactNode[] {
       elements.push(
         <ol key={`ol-${keyCounter++}`} className="my-2.5 pl-5 list-decimal space-y-1 text-neutral-800 dark:text-neutral-200">
           {items.map((item, idx) => (
-            <li key={idx}>{renderInline(item)}</li>
+            <li key={idx}>{renderInline(item, sources)}</li>
           ))}
         </ol>
       );
@@ -342,7 +435,7 @@ function renderBlocks(markdown: string): ReactNode[] {
         {paraLines.map((pl, idx) => (
           <Fragment key={idx}>
             {idx > 0 && <br />}
-            {renderInline(pl)}
+            {renderInline(pl, sources)}
           </Fragment>
         ))}
       </p>
@@ -352,6 +445,6 @@ function renderBlocks(markdown: string): ReactNode[] {
   return elements;
 }
 
-export function ChatMarkdown({ content }: { content: string }) {
-  return <div className="text-[14.5px] leading-relaxed break-words">{renderBlocks(content)}</div>;
+export function ChatMarkdown({ content, sources }: { content: string; sources?: ChatSearchSource[] }) {
+  return <div className="text-[14.5px] leading-relaxed break-words">{renderBlocks(content, sources)}</div>;
 }
