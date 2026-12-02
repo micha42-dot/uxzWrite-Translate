@@ -529,7 +529,24 @@ export function ChatWorkspace({
     const searchProviderLabel = searchDef?.name || status.search?.provider || 'Web Search';
     const webSearchActive = Boolean(webSearchEnabled && status.search?.configured);
 
-    if (webSearchActive && latestUserMsg && latestUserMsg.content.trim().length > 0) {
+    const isShortFollowUp =
+      baseSession.messages.length > 2 &&
+      latestUserMsg &&
+      (latestUserMsg.content.trim().length < 80 ||
+        /^(weiter|weiter so|mach weiter|danke|super|ok|gut|noch mehr|mehr davon)/i.test(latestUserMsg.content.trim()));
+
+    if (isShortFollowUp) {
+      for (let p = baseSession.messages.length - 1; p >= 0; p--) {
+        const m = baseSession.messages[p];
+        if (m.role === 'assistant') {
+          const eff = getEffectiveAssistantState(m);
+          if (eff.sources && eff.sources.length > 0) {
+            liveSources = eff.sources;
+            break;
+          }
+        }
+      }
+    } else if (webSearchActive && latestUserMsg && latestUserMsg.content.trim().length > 0) {
       setSearchingWeb(true);
       const queries = await extractFactCheckQueries({
         text: latestUserMsg.content,
@@ -1752,24 +1769,32 @@ export function ChatWorkspace({
                             </button>
                           </div>
 
-                          {/* üxz Handover Actions */}
-                          <div className="flex items-center gap-1.5">
-                            <button
-                              type="button"
-                              onClick={() => onSendToEditor(eff.content)}
-                              className="inline-flex items-center gap-1 px-2 py-1 text-xs font-medium rounded border border-neutral-200 dark:border-neutral-800 hover:border-neutral-900 dark:hover:border-neutral-200 text-neutral-700 dark:text-neutral-300 cursor-pointer"
-                            >
-                              <PenLine className="w-3 h-3" />
-                              <span>{isEn ? 'Open in Editor' : 'In Editor'}</span>
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => onSendToTranslate(eff.content)}
-                              className="inline-flex items-center gap-1 px-2 py-1 text-xs font-medium rounded border border-neutral-200 dark:border-neutral-800 hover:border-neutral-900 dark:hover:border-neutral-200 text-neutral-700 dark:text-neutral-300 cursor-pointer"
-                            >
-                              <Languages className="w-3 h-3" />
-                              <span>{isEn ? 'Translate' : 'Übersetzen'}</span>
-                            </button>
+                          <div className="flex items-center gap-2">
+                            {eff.content.trim().length > 0 && (
+                              <span className="text-[11px] font-mono text-neutral-400 dark:text-neutral-500 tabular-nums">
+                                {eff.content.trim().split(/\s+/).length} {isEn ? 'words' : 'Wörter'} · {eff.content.length} {isEn ? 'chars' : 'Zeichen'}
+                              </span>
+                            )}
+
+                            {/* üxz Handover Actions */}
+                            <div className="flex items-center gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => onSendToEditor(eff.content)}
+                                className="inline-flex items-center gap-1 px-2 py-1 text-xs font-medium rounded border border-neutral-200 dark:border-neutral-800 hover:border-neutral-900 dark:hover:border-neutral-200 text-neutral-700 dark:text-neutral-300 cursor-pointer"
+                              >
+                                <PenLine className="w-3 h-3" />
+                                <span>{isEn ? 'Open in Editor' : 'In Editor'}</span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => onSendToTranslate(eff.content)}
+                                className="inline-flex items-center gap-1 px-2 py-1 text-xs font-medium rounded border border-neutral-200 dark:border-neutral-800 hover:border-neutral-900 dark:hover:border-neutral-200 text-neutral-700 dark:text-neutral-300 cursor-pointer"
+                              >
+                                <Languages className="w-3 h-3" />
+                                <span>{isEn ? 'Translate' : 'Übersetzen'}</span>
+                              </button>
+                            </div>
                           </div>
                         </div>
                       )}
@@ -1843,6 +1868,30 @@ export function ChatWorkspace({
                   ))}
                 </div>
               )}
+
+              <div className="flex flex-wrap items-center gap-1.5 text-xs">
+                <button
+                  type="button"
+                  onClick={() => setInputText((prev) => (prev ? `Prüfe diesen Entwurf streng auf Fakten und belege alle Claims:\n\n${prev}` : 'Prüfe folgenden Text streng auf Fakten:\n\n'))}
+                  className="px-2 py-0.5 rounded-md border border-neutral-200 dark:border-neutral-800 bg-neutral-50 dark:bg-neutral-900 text-neutral-600 dark:text-neutral-300 hover:border-neutral-900 dark:hover:border-white transition-colors cursor-pointer"
+                >
+                  {isEn ? 'Fact-Check Draft' : 'Entwurf prüfen'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setInputText((prev) => (prev ? `Kürze und straffe diesen Text ohne Informationsverlust:\n\n${prev}` : 'Kürze und straffe folgenden Text prägnant:\n\n'))}
+                  className="px-2 py-0.5 rounded-md border border-neutral-200 dark:border-neutral-800 bg-neutral-50 dark:bg-neutral-900 text-neutral-600 dark:text-neutral-300 hover:border-neutral-900 dark:hover:border-white transition-colors cursor-pointer"
+                >
+                  {isEn ? 'Tighten & Shorten' : 'Straffen & Kürzen'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setInputText((prev) => (prev ? `Formuliere den Text im selben Stil und Ton um:\n\n${prev}` : 'Formuliere folgenden Text im gleichen Stil um:\n\n'))}
+                  className="px-2 py-0.5 rounded-md border border-neutral-200 dark:border-neutral-800 bg-neutral-50 dark:bg-neutral-900 text-neutral-600 dark:text-neutral-300 hover:border-neutral-900 dark:hover:border-white transition-colors cursor-pointer"
+                >
+                  {isEn ? 'Polish Style' : 'Stil feilen'}
+                </button>
+              </div>
 
               <div className="rounded-xl border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-[#080B10] focus-within:border-neutral-950 dark:focus-within:border-neutral-200 transition-colors p-2.5 space-y-2">
                 <textarea
