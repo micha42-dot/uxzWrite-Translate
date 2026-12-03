@@ -219,7 +219,13 @@ function renderInline(rawText: string, sources?: ChatSearchSource[]): ReactNode[
       );
     } else if (token.startsWith('[') && match[2] !== undefined && match[3] !== undefined) {
       const safeHref = sanitizeExternalHref(match[3]);
-      if (safeHref) {
+      const citation = '[' + match[2] + ']';
+      const numbers = expandCitationNumbers(citation);
+      if (numbers) {
+        const source = numbers.length === 1 ? sources?.[numbers[0] - 1] : undefined;
+        const boundSources = source && safeHref === sanitizeExternalHref(source.url) ? sources : undefined;
+        nodes.push(<Fragment key={keyCounter++}>{renderCitationToken(citation, boundSources, String(keyCounter))}</Fragment>);
+      } else if (safeHref) {
         nodes.push(
           <a
             key={`a-${keyCounter++}`}
