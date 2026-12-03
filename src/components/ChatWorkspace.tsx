@@ -1,3 +1,6 @@
+import { CHAT_PAGE_SIZE, compareChats, type ChatCursor } from '../lib/chatPages';
+import { correctDocument, correctionInput, correctionRequest, SECTION_PROMPT } from '../lib/fullCorrection';
+import { splitCorrectedDraftSection } from '../lib/correctedDraft';
 import { documentExcerpt, documentRanges, factCheckPrompt, forkChat, isBareFollowUp, modelHistory, researchContext, sourceNotes } from '../lib/chatContext';
 import { ChatDraftPanel, type DraftSuggestion } from './ChatDraftPanel';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
@@ -44,7 +47,7 @@ import {
 } from '../lib/apiClient';
 import { useUiLang } from '../lib/i18n';
 import { getProviderDefinition } from '../lib/providers';
-import { getSearchProviderDefinition } from '../lib/searchProviders';
+import { getSearchProviderDefinition, searchWithProviders, selectedSearchProviders } from '../lib/searchProviders';
 import { ChatMarkdown } from './ChatMarkdown';
 import type {
   ChatAttachment,
@@ -63,6 +66,7 @@ interface ChatWorkspaceProps {
   onChangeDraft: (text: string) => void;
   onOpenSettings: (tab?: 'llm' | 'search') => void;
   onSendToEditor: (text: string) => void;
+  onOpenEditor: () => void;
   onSendToTranslate: (text: string) => void;
 }
 
@@ -113,6 +117,7 @@ function getEffectiveAssistantState(msg: ChatMessage): {
   reasoning?: string;
   model?: string;
   sources?: ChatSearchSource[];
+  interrupted?: boolean;
   versionIndex: number;
   versionCount: number;
 } {
@@ -124,6 +129,7 @@ function getEffectiveAssistantState(msg: ChatMessage): {
       reasoning: v.reasoning,
       model: v.model ?? msg.model,
       sources: v.sources,
+      interrupted: v.interrupted,
       versionIndex: idx,
       versionCount: msg.versions.length,
     };
@@ -133,6 +139,7 @@ function getEffectiveAssistantState(msg: ChatMessage): {
     reasoning: msg.reasoning,
     model: msg.model,
     sources: msg.sources,
+    interrupted: msg.interrupted,
     versionIndex: 0,
     versionCount: 1,
   };
@@ -158,14 +165,26 @@ export function ChatWorkspace({
   onChangeDraft,
   onOpenSettings,
   onSendToEditor,
+  onOpenEditor,
   onSendToTranslate,
 }: ChatWorkspaceProps) {
   const { uiLang } = useUiLang();
   const isEn = uiLang === 'en';
   const providerDef = getProviderDefinition(status.provider);
-  const searchDef = status.search ? getSearchProviderDefinition(status.search.provider) : null;
+  const searchProviders = selectedSearchProviders(status.search, preferences.settings?.additionalSearchProviders);
+  const searchReady = searchProviders.length > 0;
+  const searchNames = searchProviders.map((id) => getSearchProviderDefinition(id).shortName).join(' + ');
+  const searchBadge = searchProviders.length > 1
+    ? `${searchProviders.length} ${isEn ? 'providers' : 'Anbieter'}`
+    : searchNames;
 
-  const [sessions, setSessions] = useState<ChatSession[]>([]);
+  const [sessions, renderSessions] = useState<ChatSession[]>([]);
+  const sessionList = useRef<ChatSession[]>([]);
+  const setSessions = useCallback((update: ChatSession[] | ((list: ChatSession[]) => ChatSession[])) => {
+    sessionList.current = typeof update === 'function' ? update(sessionList.current) : update;
+    renderSessions(sessionList.current);
+  }, []);
+  const [correctionProgress, setCorrectionProgress] = useState('');
   const [sessionsLoading, setSessionsLoading] = useState(true);
   const [activeSessionId, setActiveSessionId] = useState<string>('');
   const [draftSession, setDraftSession] = useState<ChatSession>(() =>
@@ -175,6 +194,9 @@ export function ChatWorkspace({
   const [sidebarOpen, setSidebarOpen] = useState(() =>
     typeof window !== 'undefined' ? window.innerWidth >= 768 : true
   );
+  const [olderCursor, setOlderCursor] = useState<ChatCursor | null>(null);
+  const [loadingOlder, setLoadingOlder] = useState(false);
+  const historyRevision = useRef(0);
   const [sidebarSearch, setSidebarSearch] = useState('');
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const [renameValue, setRenameValue] = useState('');
@@ -188,21 +210,19 @@ export function ChatWorkspace({
   const [editSelection, setEditSelection] = useState(false);
   const [optionsOpen, setOptionsOpen] = useState(false);
   const [applyPreferences, setApplyPreferences] = useState(true);
-  const [webSearchEnabled, setWebSearchEnabled] = useState<boolean>(() =>
-    Boolean(status.search?.configured)
-  );
+  const [webSearchEnabled, setWebSearchEnabled] = useState(searchReady);
   const [searchingWeb, setSearchingWeb] = useState(false);
-  const prevSearchConfiguredRef = useRef<boolean>(Boolean(status.search?.configured));
+  const prevSearchConfiguredRef = useRef(searchReady);
 
   useEffect(() => {
-    const isNowConfigured = Boolean(status.search?.configured);
+    const isNowConfigured = searchReady;
     if (isNowConfigured && !prevSearchConfiguredRef.current) {
       setWebSearchEnabled(true);
     } else if (!isNowConfigured && prevSearchConfiguredRef.current) {
       setWebSearchEnabled(false);
     }
     prevSearchConfiguredRef.current = isNowConfigured;
-  }, [status.search?.configured]);
+  }, [searchReady]);
 
   const [inputText, setInputText] = useState('');
   const [pendingAttachments, setPendingAttachments] = useState<ChatAttachment[]>([]);
@@ -287,11 +307,14 @@ export function ChatWorkspace({
     fetchChatSessions()
       .then((loaded) => {
         if (!active) return;
-        setSessions(loaded);
-        if (loaded.length > 0) {
+        setOlderCursor(loaded.length === CHAT_PAGE_SIZE ? loaded.at(-1)! : null);
+        const hadSessions = sessionList.current.length > 0;
+        setSessions(list => [...list, ...loaded.filter(row => !list.some(s => s.id === row.id))].sort(compareChats));
+        if (!hadSessions && loaded.length > 0) {
           setActiveSessionId(loaded[0].id);
         }
       })
+      .catch(error => { if (active) setChatError(String(error)); })
       .finally(() => {
         if (active) setSessionsLoading(false);
       });
@@ -388,8 +411,7 @@ export function ChatWorkspace({
   const pendingWrite = useRef(Promise.resolve());
   const writeSession = useCallback((session: ChatSession) => {
     pendingWrite.current = pendingWrite.current.then(async () => {
-      const saved = await saveChatSession(session);
-      if (!saved.some(s => s.id === session.id)) throw new Error();
+      await saveChatSession(session);
     }).catch(() => {
       setChatError(isEn ? 'This conversation could not be saved.' : 'Dieses Gespräch konnte nicht gespeichert werden.');
     });
@@ -436,13 +458,28 @@ export function ChatWorkspace({
     textareaRef.current?.focus();
   }
 
+  async function loadOlder() {
+    if (!olderCursor || loadingOlder) return;
+    const revision = historyRevision.current;
+    setLoadingOlder(true);
+    try {
+      const page = await fetchChatSessions(olderCursor);
+      if (revision !== historyRevision.current) return;
+      setSessions(list => [...list, ...page.filter(row => !list.some(s => s.id === row.id))].sort(compareChats));
+      setOlderCursor(page.length === CHAT_PAGE_SIZE ? page.at(-1)! : null);
+    } catch (error) { setChatError(String(error)); }
+    finally { setLoadingOlder(false); }
+  }
+
   async function handleDeleteSession(id: string) {
     if (streamingSessionId === id) {
       abortRef.current?.abort();
     }
     setConfirmDeleteId((curr) => (curr === id ? null : curr));
     await pendingWrite.current;
-    const updated = await deleteChatSession(id);
+    try { await deleteChatSession(id); } catch (error) { setChatError(String(error)); return; }
+    historyRevision.current++;
+    const updated = sessionList.current.filter(s => s.id !== id);
     setSessions(updated);
     if (activeSessionId === id) {
       if (updated.length > 0) {
@@ -457,7 +494,9 @@ export function ChatWorkspace({
   async function handleClearAllChats() {
     if (isStreaming) abortRef.current?.abort();
     await pendingWrite.current;
-    await clearChatSessions();
+    try { await clearChatSessions(); } catch (error) { setChatError(String(error)); return; }
+    historyRevision.current++;
+    setOlderCursor(null);
     setSessions([]);
     setActiveSessionId('');
     setDraftSession(createEmptySession(isEn ? 'New Chat' : 'Neuer Chat'));
@@ -530,8 +569,8 @@ export function ChatWorkspace({
     let liveSources: ChatSearchSource[] | undefined;
     let searchQueryUsed: string | undefined;
     let searchFailed = false;
-    const searchProviderLabel = searchDef?.name || status.search?.provider || 'Web Search';
-    const webSearchActive = Boolean(webSearchEnabled && status.search?.configured);
+    let searchProviderLabel = searchNames;
+    const webSearchActive = webSearchEnabled && searchReady;
 
     if (!latestUserMsg) {
       setIsStreaming(false);
@@ -539,8 +578,30 @@ export function ChatWorkspace({
       return;
     }
     const previousTurns = baseSession.messages.slice(0, actualUserIdx);
+    const full = !editTarget && !latestUserMsg.draftContext?.includes('Return just the replacement text for the selected passage.')
+      ? correctionInput(latestUserMsg, previousTurns) : null;
+
+    function updateReply(patch: Partial<ChatReplyVersion>, persist = false) {
+      const current = sessionList.current.find(s => s.id === baseSession.id);
+      if (!current) return;
+      const snapshot = {
+        ...current,
+        updatedAt: new Date().toISOString(),
+        messages: current.messages.map(m => {
+          if (m.id !== targetAssistantMsgId) return m;
+          const changes = { ...patch, sources: liveSources, searchQuery: searchQueryUsed };
+          const versions = m.versions?.map((v, index, list) => index === list.length - 1 ? { ...v, ...changes } : v);
+          return { ...m, ...changes, versions };
+        }),
+      };
+      setSessions(list => list.map(s => s.id === snapshot.id ? snapshot : s));
+      if (persist) return writeSession(snapshot);
+    }
+    const saveInterrupted = () => { void updateReply({ interrupted: true }, true); };
+    controller.signal.addEventListener('abort', saveInterrupted, { once: true });
     try {
-      if (webSearchActive && !editTarget && latestUserMsg.content.trim()) {
+      const needsResearch = !full || /(?:fakt|recherch|beleg|verifi|fact.check|research|sources)/i.test(full.instruction);
+      if (webSearchActive && needsResearch && !editTarget && latestUserMsg.content.trim()) {
         setSearchingWeb(true);
         const queries = await planChatSearch({
           text: latestUserMsg.content,
@@ -555,34 +616,18 @@ export function ChatWorkspace({
           setChatError(isEn ? 'Search planning failed. Using the conversation so far.' : 'Die Suchplanung ist fehlgeschlagen. Die Antwort nutzt den bisherigen Verlauf.');
         } else if (queries.length > 0) {
           searchQueryUsed = queries.join(' · ');
-          const perQueryMax = queries.length > 1 ? 4 : 5;
-
-          const results = await Promise.all(
-            queries.map((q) => executeWebSearch(q, perQueryMax, controller.signal))
-          );
+          const results = await searchWithProviders(queries, searchProviders, controller.signal, executeWebSearch);
           setSearchingWeb(false);
           if (controller.signal.aborted) return;
 
-          const okResults = results.filter((r): r is Extract<(typeof results)[number], { ok: true }> => r.ok);
-          if (okResults.length === 0) {
-            const firstErr = results.find((r): r is Extract<(typeof results)[number], { ok: false }> => !r.ok);
-            searchFailed = true;
-            setChatError(firstErr?.error || (isEn ? 'Web search failed.' : 'Websuche fehlgeschlagen.'));
+          liveSources = results.sources;
+          searchFailed = results.successes.length === 0;
+          searchProviderLabel = results.successes.map((id) => getSearchProviderDefinition(id).name).join(' + ');
+          if (results.failures.size) {
+            setChatError([...results.failures].map(([id, error]) =>
+              `${getSearchProviderDefinition(id).name} · ${error}`
+            ).join(' | '));
           }
-
-          const seenUrls = new Set<string>();
-          const merged: ChatSearchSource[] = [];
-          for (const r of okResults) {
-            for (const src of r.sources) {
-              const normUrl = src.url.replace(/#.*$/, '');
-              if (seenUrls.has(normUrl)) continue;
-              seenUrls.add(normUrl);
-              merged.push(src);
-              if (merged.length >= 8) break;
-            }
-            if (merged.length >= 8) break;
-          }
-          liveSources = merged;
         }
         setSearchingWeb(false);
       }
@@ -595,63 +640,30 @@ export function ChatWorkspace({
         ? (searchQueryUsed ? 'New search results:' : 'Evidence from the previous answer. No fresh search:') + '\n' + sourceNotes(liveSources)
         : searchFailed ? 'The search failed. Explain which claims remain unresolved using the evidence already in the conversation.'
         : searchQueryUsed ? 'This search returned no sources.' : '';
-      const conversationMessages = modelHistory(previousTurns, latestUserMsg, evidence);
 
-      const updateAssistantPlaceholder = (patch: {
-        content?: string;
-        reasoning?: string;
-        done?: boolean;
-      }) => {
-        setSessions((prev) =>
-          prev.map((s) => {
-            if (s.id !== baseSession.id) return s;
-            return {
-              ...s,
-              updatedAt: new Date().toISOString(),
-              messages: s.messages.map((m) => {
-                if (m.id !== targetAssistantMsgId) return m;
-                if (m.versions && m.versions.length > 0) {
-                  const idx = m.versions.length - 1;
-                  const nextVersions = m.versions.map((v, i) =>
-                    i === idx
-                      ? {
-                          ...v,
-                          content: patch.content ?? v.content,
-                          reasoning: patch.reasoning !== undefined ? patch.reasoning : v.reasoning,
-                          sources: liveSources ?? v.sources,
-                        }
-                      : v
-                  );
-                  return {
-                    ...m,
-                    content: patch.content ?? m.content,
-                    reasoning: patch.reasoning !== undefined ? patch.reasoning : m.reasoning,
-                    sources: liveSources ?? m.sources,
-                    searchQuery: searchQueryUsed ?? m.searchQuery,
-                    versions: nextVersions,
-                    activeVersionIndex: idx,
-                  };
-                }
-                return {
-                  ...m,
-                  content: patch.content ?? m.content,
-                  reasoning: patch.reasoning !== undefined ? patch.reasoning : m.reasoning,
-                  sources: liveSources ?? m.sources,
-                  searchQuery: searchQueryUsed ?? m.searchQuery,
-                };
-              }),
-            };
-          })
-        );
-      };
-
-      // Attach search sources right away so user sees citations even while streaming
-      if (liveSources) {
-        updateAssistantPlaceholder({});
+      if (full) {
+        const previousFindings = previousTurns.length ? researchContext(previousTurns, { ...latestUserMsg, attachments: undefined, draftContext: undefined }) : '';
+        const correctedText = await correctDocument(full.text, controller.signal, async sections => {
+          const result = await streamChatRequest({
+            sectionBatch: true,
+            messages: [{ role: 'user', content: JSON.stringify({ instruction: full.instruction, previousFindings, evidence, sections }) }],
+            systemPrompt: SECTION_PROMPT,
+            applyPreferences, preferences, model: status.model, temperature: 0,
+            signal: controller.signal, onDelta: () => {}, onRetryNotice: setRetryNotice,
+          });
+          if (!result.ok) throw new Error(result.error);
+          return result.text;
+        }, (done, total) => setCorrectionProgress(isEn ? 'Proofreading · ' + done + '/' + total : 'Vollkorrektur · ' + done + '/' + total),
+        isEn ? 'The model did not return every section. Please retry.' : 'Das Modell hat nicht alle Abschnitte zurückgegeben. Bitte erneut versuchen.');
+        controller.signal.throwIfAborted();
+        controller.signal.removeEventListener('abort', saveInterrupted);
+        await updateReply({ content: (isEn ? '## Corrected Draft' : '## Korrigierte Fassung') + '\n' + correctedText }, true);
+        return;
       }
+      if (liveSources) updateReply({});
 
       const result = await streamChatRequest({
-        messages: conversationMessages,
+        messages: modelHistory(previousTurns, latestUserMsg, evidence),
         systemPrompt: baseSession.systemPrompt,
         applyPreferences,
         temperature: baseSession.temperature ?? 0.6,
@@ -660,75 +672,37 @@ export function ChatWorkspace({
         webSearch: searchQueryUsed && liveSources?.length ? { active: true, provider: searchProviderLabel } : undefined,
         signal: controller.signal,
         onDelta: (accText) => {
-          updateAssistantPlaceholder({ content: accText });
+          updateReply({ content: accText });
         },
         onReasoningDelta: (accReasoning) => {
-          updateAssistantPlaceholder({ reasoning: accReasoning });
+          updateReply({ reasoning: accReasoning });
         },
         onRetryNotice: setRetryNotice,
       });
 
       if (controller.signal.aborted) return;
       if (!result.ok) {
+        saveInterrupted();
         setChatError(result.error);
         return;
       }
 
       if (editTarget && result.text.trim()) {
-        setSuggestion({ ...editTarget, replacement: result.text.trim() });
+        const replacement = splitCorrectedDraftSection(result.text)?.correctedBody ?? result.text.trim();
+        if (replacement) setSuggestion({ ...editTarget, replacement });
       }
-      const completedSession: ChatSession = {
-        ...baseSession,
-        updatedAt: new Date().toISOString(),
-        messages: baseSession.messages.map((m) => {
-          if (m.id !== targetAssistantMsgId) return m;
-          if (m.versions && m.versions.length > 0) {
-            const idx = m.versions.length - 1;
-            const nextVersions = m.versions.map((v, i) =>
-              i === idx
-                ? {
-                    ...v,
-                    content: result.text,
-                    reasoning: result.reasoning || undefined,
-                    model: status.model,
-                    sources: liveSources ?? v.sources,
-                  }
-                : v
-            );
-            return {
-              ...m,
-              content: result.text,
-              reasoning: result.reasoning || undefined,
-              model: status.model,
-              sources: liveSources ?? m.sources,
-              searchQuery: searchQueryUsed ?? m.searchQuery,
-              versions: nextVersions,
-              activeVersionIndex: idx,
-            };
-          }
-          return {
-            ...m,
-            content: result.text,
-            reasoning: result.reasoning || undefined,
-            model: status.model,
-            sources: liveSources ?? m.sources,
-            searchQuery: searchQueryUsed ?? m.searchQuery,
-          };
-        }),
-      };
-
-      setSessions((prev) =>
-        prev.map((s) => (s.id === baseSession.id ? completedSession : s))
-      );
-
-      await writeSession(completedSession);
+      controller.signal.removeEventListener('abort', saveInterrupted);
+      await updateReply({ content: result.text, reasoning: result.reasoning || undefined, model: status.model }, true);
     } catch (err) {
       if (!controller.signal.aborted) {
+        saveInterrupted();
         setChatError(err instanceof Error ? err.message : (isEn ? 'Streaming failed.' : 'Streaming fehlgeschlagen.'));
       }
     } finally {
+      controller.signal.removeEventListener('abort', saveInterrupted);
       if (abortRef.current === controller) {
         abortRef.current = null;
+        setCorrectionProgress('');
         setIsStreaming(false);
         setStreamingSessionId(null);
         setSearchingWeb(false);
@@ -759,6 +733,7 @@ export function ChatWorkspace({
       role: 'user',
       content: rawText,
       draftContext,
+      correctionDraft: draftOpen && !edit && correctionRequest(rawText) ? draftText : undefined,
       attachments: pendingAttachments.length > 0 ? [...pendingAttachments] : undefined,
       createdAt: now,
     };
@@ -808,6 +783,8 @@ export function ChatWorkspace({
                 reasoning: prevEff.reasoning,
                 model: prevEff.model,
                 sources: prevEff.sources,
+                interrupted: prevEff.interrupted,
+                searchQuery: targetMsg.searchQuery,
                 createdAt: targetMsg.createdAt,
               },
             ]
@@ -828,6 +805,7 @@ export function ChatWorkspace({
             reasoning: undefined,
             sources: undefined,
             searchQuery: undefined,
+            interrupted: undefined,
             model: status.model,
             versions: nextVersions,
             activeVersionIndex: nextVersions.length - 1,
@@ -894,6 +872,8 @@ export function ChatWorkspace({
           reasoning: ver.reasoning,
           model: ver.model ?? m.model,
           sources: ver.sources,
+          interrupted: ver.interrupted,
+          searchQuery: ver.searchQuery,
           activeVersionIndex: clamped,
         };
       }),
@@ -978,6 +958,7 @@ export function ChatWorkspace({
         if (eff.reasoning) {
           parts.push(`<details>\n<summary>Denkprozess</summary>\n\n${eff.reasoning}\n\n</details>`);
         }
+        if (eff.interrupted) parts.push(isEn ? 'Interrupted' : 'Unterbrochen');
         parts.push(eff.content);
         if (eff.sources && eff.sources.length > 0) {
           parts.push(
@@ -999,7 +980,7 @@ export function ChatWorkspace({
   }
 
   function handleToggleWebSearch() {
-    if (!status.search?.configured) {
+    if (!searchReady) {
       onOpenSettings('search');
       return;
     }
@@ -1044,8 +1025,8 @@ export function ChatWorkspace({
       },
       {
         title: isEn ? 'Live Web Research' : 'Live-Webrecherche',
-        subtitle: status.search?.configured && searchDef
-          ? `${searchDef.shortName} · ${isEn ? 'ready' : 'bereit'}`
+        subtitle: searchReady
+          ? `${searchNames} · ${isEn ? 'ready' : 'bereit'}`
           : isEn
             ? 'Live answers with citations'
             : 'Aktuelle Fakten mit Quellen',
@@ -1055,7 +1036,7 @@ export function ChatWorkspace({
         useSearch: true,
       },
     ],
-    [isEn, status.search?.configured, searchDef]
+    [isEn, searchReady, searchNames]
   );
 
   const shortModelName = status.model.split('/').pop() || status.model;
@@ -1251,6 +1232,9 @@ export function ChatWorkspace({
                   );
                 })
               )}
+              {olderCursor && <button type="button" disabled={loadingOlder} onClick={() => void loadOlder()} className="w-full rounded-md border p-2 text-xs">
+                {isEn ? 'Load older chats' : 'Ältere Chats laden'}
+              </button>}
             </div>
 
             {sessions.length > 0 && (
@@ -1447,7 +1431,7 @@ export function ChatWorkspace({
                         type="button"
                         onClick={() => {
                           if (item.useSearch) {
-                            if (!status.search?.configured) {
+                            if (!searchReady) {
                               onOpenSettings('search');
                               return;
                             }
@@ -1550,19 +1534,7 @@ export function ChatWorkspace({
 
                   // Assistant turn
                   const eff = getEffectiveAssistantState(msg);
-                  let effectiveSources = eff.sources;
-                  if (!effectiveSources || effectiveSources.length === 0) {
-                    for (let p = idx - 1; p >= 0; p--) {
-                      const prevMsg = activeSession.messages[p];
-                      if (prevMsg.role === 'assistant') {
-                        const prevEff = getEffectiveAssistantState(prevMsg);
-                        if (prevEff.sources && prevEff.sources.length > 0) {
-                          effectiveSources = prevEff.sources;
-                          break;
-                        }
-                      }
-                    }
-                  }
+                  const corrected = splitCorrectedDraftSection(eff.content);
                   const isCurrentlyStreamingMsg =
                     isStreaming && streamingSessionId === activeSession.id && idx === activeSession.messages.length - 1;
                   const reasoningExpanded = Boolean(expandedReasoning[msg.id]);
@@ -1572,6 +1544,8 @@ export function ChatWorkspace({
                     <div key={msg.id} className="space-y-2.5">
                       <div className="flex items-center gap-2 text-[11px] font-mono text-neutral-400 dark:text-neutral-500">
                         <span className="font-semibold text-neutral-700 dark:text-neutral-300">üxz</span>
+                        {eff.interrupted && <span>{isEn ? 'Interrupted' : 'Unterbrochen'}</span>}
+                        {isCurrentlyStreamingMsg && correctionProgress && <span role="status">{correctionProgress}</span>}
                         {eff.model && (
                           <>
                             <span aria-hidden="true">·</span>
@@ -1690,8 +1664,8 @@ export function ChatWorkspace({
                           <span>
                             {searchingWeb
                               ? isEn
-                                ? `Searching ${searchDef?.name || 'the web'}…`
-                                : `Durchsuche ${searchDef?.name || 'das Web'}…`
+                                ? `Searching ${searchNames}…`
+                                : `Durchsuche ${searchNames}…`
                               : isEn
                                 ? 'Generating response…'
                                 : 'Antwort wird generiert…'}
@@ -1700,7 +1674,8 @@ export function ChatWorkspace({
                       ) : (
                         <ChatMarkdown
                           content={eff.content}
-                          sources={effectiveSources}
+                          split={corrected}
+                          sources={eff.sources}
                           isStreaming={isCurrentlyStreamingMsg}
                           onSendToEditor={onSendToEditor}
                           onSendToTranslate={onSendToTranslate}
@@ -1708,7 +1683,7 @@ export function ChatWorkspace({
                       )}
 
                       {/* Assistant Action & Branching Bar */}
-                      {!isCurrentlyStreamingMsg && eff.content.length > 0 && (
+                      {!isCurrentlyStreamingMsg && (eff.content.length > 0 || eff.interrupted) && (
                         <div className="flex flex-wrap items-center justify-between gap-2 pt-1 text-neutral-500 dark:text-neutral-400">
                           <div className="flex flex-wrap items-center gap-1">
                             {eff.versionCount > 1 && (
@@ -1737,7 +1712,7 @@ export function ChatWorkspace({
                               </div>
                             )}
 
-                            <button
+                            {!corrected && <button
                               type="button"
                               onClick={() => void handleCopy(msg.id, eff.content)}
                               className="inline-flex items-center gap-1 px-2 py-1 text-xs rounded hover:bg-neutral-100 dark:hover:bg-neutral-900 hover:text-neutral-950 dark:hover:text-white cursor-pointer"
@@ -1748,7 +1723,7 @@ export function ChatWorkspace({
                                 <Copy className="w-3.5 h-3.5" />
                               )}
                               <span>{isEn ? 'Copy' : 'Kopieren'}</span>
-                            </button>
+                            </button>}
 
                             <button
                               type="button"
@@ -1783,15 +1758,14 @@ export function ChatWorkspace({
                               </span>
                             )}
 
-                            {/* üxz Handover Actions */}
-                            <div className="flex items-center gap-1.5">
+                            {!corrected && <div className="flex items-center gap-1.5">
                               <button
                                 type="button"
                                 onClick={() => onSendToEditor(eff.content)}
                                 className="inline-flex items-center gap-1 px-2 py-1 text-xs font-medium rounded border border-neutral-200 dark:border-neutral-800 hover:border-neutral-900 dark:hover:border-neutral-200 text-neutral-700 dark:text-neutral-300 cursor-pointer"
                               >
                                 <PenLine className="w-3 h-3" />
-                                <span>{isEn ? 'Open in Editor' : 'In Editor'}</span>
+                                <span>{isEn ? 'Send reply to editor' : 'Antwort in Editor'}</span>
                               </button>
                               <button
                                 type="button"
@@ -1801,7 +1775,7 @@ export function ChatWorkspace({
                                 <Languages className="w-3 h-3" />
                                 <span>{isEn ? 'Translate' : 'Übersetzen'}</span>
                               </button>
-                            </div>
+                            </div>}
                           </div>
                         </div>
                       )}
@@ -1878,11 +1852,15 @@ export function ChatWorkspace({
               )}
 
               <div className="flex flex-wrap items-center gap-1.5 text-xs">
+                <button type="button" className="px-2 py-0.5 rounded-md border" onClick={() => {
+                  setInputText(text => (isEn ? 'Proofread the entire text:' : 'Korrigiere den ganzen Text:') + '\n\n' + text);
+                  textareaRef.current?.focus();
+                }}>{isEn ? 'Proofread full text' : 'Vollkorrektur'}</button>
                 <button
                   type="button"
                   onClick={() => {
                     updateSessionMetadata({ systemPrompt: factCheckPrompt(isEn) });
-                    if (status.search?.configured) setWebSearchEnabled(true);
+                    if (searchReady) setWebSearchEnabled(true);
                     setInputText(prev => (isEn ? 'Fact-check this draft:' : 'Prüfe diesen Beitrag auf Fakten:') + '\n\n' + prev);
                     textareaRef.current?.focus();
                   }}
@@ -1955,9 +1933,10 @@ export function ChatWorkspace({
                     <button
                       type="button"
                       onClick={handleToggleWebSearch}
-                      aria-pressed={webSearchEnabled && Boolean(status.search?.configured)}
+                      title={searchNames}
+                      aria-pressed={webSearchEnabled && searchReady}
                       className={`inline-flex items-center gap-1.5 h-8 px-2.5 rounded-md border text-xs font-medium transition-colors cursor-pointer ${
-                        webSearchEnabled && status.search?.configured
+                        webSearchEnabled && searchReady
                           ? 'border-neutral-950 dark:border-white bg-neutral-950 dark:bg-white text-white dark:text-neutral-950'
                           : 'border-neutral-200 dark:border-neutral-800 text-neutral-700 dark:text-neutral-300 hover:border-neutral-900 dark:hover:border-neutral-200'
                       }`}
@@ -1965,7 +1944,7 @@ export function ChatWorkspace({
                       <Globe className="w-3.5 h-3.5" />
                       <span>
                         {isEn ? 'Web Search' : 'Websuche'}
-                        {status.search?.configured && searchDef ? ` · ${searchDef.shortName}` : ''}
+                        {searchReady ? ` · ${searchBadge}` : ''}
                       </span>
                     </button>
 
@@ -2023,7 +2002,7 @@ export function ChatWorkspace({
             </div>
           </div>
         </div>
-        {draftOpen && <ChatDraftPanel english={isEn} text={draftText} onChange={onChangeDraft} onSelect={setSelection}
+        {draftOpen && <ChatDraftPanel english={isEn} text={draftText} onOpenEditor={onOpenEditor} onChange={onChangeDraft} onSelect={setSelection}
           hasSelection={selection.text === draftText && selection.end > selection.start} edit={editSelection} onEdit={setEditSelection}
           suggestion={suggestion?.sessionId === activeSession.id ? suggestion : null} dismiss={() => setSuggestion(null)} />}
         </div>

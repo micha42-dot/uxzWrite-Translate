@@ -12,6 +12,7 @@ export interface DraftSuggestion {
 interface Props {
   english: boolean;
   text: string;
+  onOpenEditor: () => void;
   onChange: (text: string) => void;
   onSelect: (range: { start: number; end: number; text: string }) => void;
   hasSelection: boolean;
@@ -21,14 +22,19 @@ interface Props {
   dismiss: () => void;
 }
 
-export function ChatDraftPanel({ english, text, onChange, onSelect, hasSelection, edit, onEdit, suggestion, dismiss }: Props) {
+export function ChatDraftPanel({ english, text, onOpenEditor, onChange, onSelect, hasSelection, edit, onEdit, suggestion, dismiss }: Props) {
   const diff = useMemo(() => suggestion && computeWordDiff(
     suggestion.original.slice(suggestion.start, suggestion.end), suggestion.replacement
   ), [suggestion]);
   const stale = suggestion && text !== suggestion.original;
   return (
     <aside className="flex flex-col gap-2 min-h-0 p-3 border-t md:border-t-0 md:border-l border-neutral-300 dark:border-neutral-700 h-[36%] md:h-full md:w-[40%] overflow-y-auto">
-      <label htmlFor="chat-editor-draft" className="text-sm font-semibold">{english ? 'Editor draft' : 'Entwurf im Schreibeditor'}</label>
+      <div className="flex items-center justify-between gap-2">
+        <label htmlFor="chat-editor-draft" className="text-sm font-semibold">{english ? 'Editor draft' : 'Entwurf im Schreibeditor'}</label>
+        <button type="button" onClick={onOpenEditor} className="rounded border px-2 py-1 text-xs">
+          {english ? 'Open draft in editor' : 'Entwurf im Editor öffnen'}
+        </button>
+      </div>
       <textarea id="chat-editor-draft" value={text}
         onChange={event => onChange(event.target.value)}
         onSelect={event => {

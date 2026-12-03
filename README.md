@@ -23,7 +23,7 @@ Of course, it isn't turnkey out of the box — you still need an API key from [O
 
 ### Multi-Turn Chat & Live Web Research
 - **Deep Thinking & Rich Markdown**: Multi-turn chat workspace inspired by [DeepSeek Chat Demo](https://github.com/deepseek-ai/chat-demo) with collapsible reasoning accordions (`reasoning_content`, Anthropic `thinking_delta`, `<think>...</think>`), XSS-safe Markdown + code copy, response branching (`1/2`), edit-and-resend, voice dictation, Read Aloud, file attachments, and one-click **Open in Editor** / **Translate** handoff.
-- **Pluggable Web Search APIs**: Ground chat replies in live web results via **Tavily**, **Brave Search**, **Serper (Google)**, **Exa**, or your own open-source **SearXNG** instance with inline clickable citations.
+- **Web search with inline citations** supports **Tavily**, **LangSearch**, **Brave Search**, **Serper (Google)**, **Exa**, and **SearXNG**. Under **Web Search APIs**, choose a default and optionally select additional configured providers. Each selected provider receives each planned query. The chat combines their results and removes duplicate source links.
 
 ### Multi-Provider APIs & OpenRouter Alternatives
 Switch providers anytime in the API drawer or the **Models** browser — per-provider keys, base URLs, and selected models are remembered independently:

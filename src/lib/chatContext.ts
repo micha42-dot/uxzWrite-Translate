@@ -92,7 +92,8 @@ export function sourceNotes(sources: ChatSearchSource[]): string {
 export function chatTurnContent(message: ChatMessage, query: string, attachmentBudget = 12000): string {
   if (message.role === 'assistant') {
     const version = message.versions?.[message.activeVersionIndex ?? message.versions.length - 1];
-    const content = version ? version.content : message.content;
+    const reply = version ?? message;
+    const content = reply.interrupted ? '[Interrupted response]\n' + reply.content : reply.content;
     const sources = version ? version.sources : message.sources;
     return sources?.length ? content + '\n\n[Sources for this reply]\n' + sourceNotes(sources) : content;
   }

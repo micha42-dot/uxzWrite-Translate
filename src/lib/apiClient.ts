@@ -1,3 +1,6 @@
+import { CHAT_PAGE_SIZE, type ChatCursor } from './chatPages';
+import { CORRECTION_OUTPUT_INSTRUCTION } from './correctedDraft';
+import { searchLangSearch } from '../../supabase/functions/_shared/langSearch.ts';
 import { DEFAULT_CHAT_PROMPT, SEARCH_PLAN_PROMPT, documentExcerpt, isBareFollowUp, parseSearchPlan } from './chatContext';
 import {
   API_PROVIDERS,
@@ -374,13 +377,13 @@ function persistProviderMaps() {
   }
 }
 
-function getBackendFallbackHeaders(providerOverride?: ApiProviderId): Record<string, string> {
+function getBackendFallbackHeaders(providerOverride?: ApiProviderId, searchProvider = memorySearchProvider): Record<string, string> {
   const p = providerOverride || memoryProvider;
   const key = getActiveApiKey(p);
   const baseUrl = getActiveBaseUrl(p);
   const headers: Record<string, string> = {
     'X-Provider-Id': p,
-    'X-Search-Provider': memorySearchProvider,
+    'X-Search-Provider': searchProvider,
   };
   if (key) {
     headers['X-Provider-Key'] = key;
@@ -391,7 +394,7 @@ function getBackendFallbackHeaders(providerOverride?: ApiProviderId): Record<str
   if (p === 'custom' || p === 'requesty') {
     headers['X-Custom-Base-Url'] = baseUrl;
   }
-  const activeSearchKey = memorySearchKeys[memorySearchProvider];
+  const activeSearchKey = memorySearchKeys[searchProvider];
   if (activeSearchKey) {
     headers['X-Search-Key'] = activeSearchKey;
   }
@@ -1258,6 +1261,10 @@ async function executeWebSearchStatic(params: {
   const def = getSearchProviderDefinition(params.provider);
 
   try {
+    if (params.provider === 'langsearch') {
+      return await searchLangSearch(params.apiKey, query, maxResults, params.signal);
+    }
+
     if (params.provider === 'tavily') {
       const res = await fetch('https://api.tavily.com/search', {
         method: 'POST',
@@ -1377,8 +1384,8 @@ async function executeWebSearchStatic(params: {
     if (err instanceof TypeError) {
       throw new Error(
         isEnglishUi()
-          ? `${def.name} blocked direct browser CORS access. Use Tavily / Exa / CORS-enabled SearXNG in static mode, or run the Node server.`
-          : `${def.name} blockiert direkte Browser-CORS-Anfragen. Im statischen Modus funktionieren Tavily, Exa oder CORS-aktiviertes SearXNG direkt — ansonsten Node-Server starten.`
+          ? `Browser request to ${def.name} failed. Check the connection or use the Node server or Supabase proxy for CORS support.`
+          : `Browseranfrage an ${def.name} fehlgeschlagen. Prüfe die Verbindung oder nutze bei CORS-Problemen den Node-Server oder Supabase-Proxy.`
       );
     }
     throw err;
@@ -1388,7 +1395,8 @@ async function executeWebSearchStatic(params: {
 export async function executeWebSearch(
   query: string,
   maxResults = 5,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  provider?: SearchProviderId
 ): Promise<
   | { ok: true; provider: SearchProviderId; sources: ChatSearchSource[] }
   | { ok: false; error: string; notConfigured?: boolean }
@@ -1398,7 +1406,7 @@ export async function executeWebSearch(
 
   if (isSupabaseConfigured()) {
     const res = await invokeSupabaseProxy<{ provider: SearchProviderId; sources: ChatSearchSource[] }>(
-      { action: 'search', query: cleanQuery, maxResults },
+      { action: 'search', query: cleanQuery, maxResults, provider },
       signal
     );
     if (!res.ok) {
@@ -1410,7 +1418,7 @@ export async function executeWebSearch(
     }
     return {
       ok: true,
-      provider: res.data.provider || memorySearchProvider,
+      provider: res.data.provider || provider || memorySearchProvider,
       sources: res.data.sources ?? [],
     };
   }
@@ -1423,9 +1431,9 @@ export async function executeWebSearch(
         signal,
         headers: {
           'Content-Type': 'application/json',
-          ...getBackendFallbackHeaders(),
+          ...getBackendFallbackHeaders(undefined, provider),
         },
-        body: JSON.stringify({ query: cleanQuery, maxResults }),
+        body: JSON.stringify({ query: cleanQuery, maxResults, provider }),
       });
       const data = (await res.json().catch(() => ({}))) as {
         provider?: SearchProviderId;
@@ -1442,7 +1450,7 @@ export async function executeWebSearch(
       }
       return {
         ok: true,
-        provider: data.provider || memorySearchProvider,
+        provider: data.provider || provider || memorySearchProvider,
         sources: data.sources ?? [],
       };
     } catch (err) {
@@ -1453,10 +1461,11 @@ export async function executeWebSearch(
     }
   }
 
-  const activeKey = memorySearchKeys[memorySearchProvider] || '';
+  const target = provider ?? memorySearchProvider;
+  const activeKey = memorySearchKeys[target] || '';
   if (
-    (memorySearchProvider === 'searxng' && !memorySearxngUrl) ||
-    (memorySearchProvider !== 'searxng' && !activeKey)
+    (target === 'searxng' && !memorySearxngUrl) ||
+    (target !== 'searxng' && !activeKey)
   ) {
     return {
       ok: false,
@@ -1469,14 +1478,14 @@ export async function executeWebSearch(
 
   try {
     const sources = await executeWebSearchStatic({
-      provider: memorySearchProvider,
+      provider: target,
       apiKey: activeKey,
       searxngUrl: memorySearxngUrl,
       query: cleanQuery,
       maxResults,
       signal,
     });
-    return { ok: true, provider: memorySearchProvider, sources };
+    return { ok: true, provider: target, sources };
   } catch (err) {
     return {
       ok: false,
@@ -2307,6 +2316,7 @@ export async function planChatSearch(params: {
 }
 
 export async function streamChatRequest(params: {
+  sectionBatch?: boolean;
   messages: Array<{ role: 'user' | 'assistant'; content: string }>;
   systemPrompt?: string;
   applyPreferences?: boolean;
@@ -2332,6 +2342,7 @@ export async function streamChatRequest(params: {
     const activePreferences = params.preferences ?? memoryPreferences;
     const supabaseSystemParts: string[] = [
       params.systemPrompt?.trim() || DEFAULT_CHAT_PROMPT,
+      ...(params.sectionBatch ? [] : [CORRECTION_OUTPUT_INSTRUCTION]),
     ];
     if (params.applyPreferences ?? true) {
       const block = buildGlossaryAndRulesPromptBlock(activePreferences);
@@ -2375,6 +2386,7 @@ export async function streamChatRequest(params: {
               provider: activeProvider,
               messages: params.messages,
               systemPrompt: params.systemPrompt?.trim() || DEFAULT_CHAT_PROMPT,
+              sectionBatch: params.sectionBatch,
               applyPreferences: params.applyPreferences ?? true,
               temperature: params.temperature ?? 0.6,
               model: params.model,
@@ -2526,6 +2538,7 @@ export async function streamChatRequest(params: {
   const activePreferences = params.preferences ?? memoryPreferences;
   const systemParts: string[] = [
     params.systemPrompt?.trim() || DEFAULT_CHAT_PROMPT,
+    ...(params.sectionBatch ? [] : [CORRECTION_OUTPUT_INSTRUCTION]),
   ];
   if (params.applyPreferences ?? true) {
     const customBlock = buildGlossaryAndRulesPromptBlock(activePreferences);
@@ -3611,19 +3624,26 @@ export async function saveWritingPreferences(prefs: WritingPreferences): Promise
   return memoryPreferences;
 }
 
-export async function fetchChatSessions(): Promise<ChatSession[]> {
+export async function fetchChatSessions(before?: ChatCursor): Promise<ChatSession[]> {
   if (isSupabaseConfigured()) {
     const sb = getSupabaseClient();
     if (!sb) return [];
     const { data: userRes } = await sb.auth.getUser();
     if (!userRes.user) return [];
-    const { data, error } = await sb
+    let query = sb
       .from('uxz_chats')
       .select('*')
       .eq('user_id', userRes.user.id)
       .order('updated_at', { ascending: false })
-      .limit(40);
-    if (error || !data) return [];
+      .order('id', { ascending: false })
+      .limit(CHAT_PAGE_SIZE);
+    if (before) {
+      const date = JSON.stringify(before.updatedAt);
+      query = query.or('updated_at.lt.' + date + ',and(updated_at.eq.' + date + ',id.lt.' + JSON.stringify(before.id) + ')');
+    }
+    const { data, error } = await query;
+    if (error) throw new Error(error.message);
+    if (!data) return [];
     return data.map((row) => ({
       id: row.id,
       title: row.title,
@@ -3638,20 +3658,21 @@ export async function fetchChatSessions(): Promise<ChatSession[]> {
 
   const hasBackend = await detectBackend();
   if (hasBackend) {
-    const res = await fetch('./api/chats');
-    if (!res.ok) return [];
+    const params = before ? '?' + new URLSearchParams({ before: before.updatedAt, id: before.id }) : '';
+    const res = await fetch('./api/chats' + params);
+    if (!res.ok) throw new Error('HTTP ' + res.status);
     const data = (await res.json()) as { sessions?: ChatSession[] };
     return data.sessions ?? [];
   }
-  return idbLoadChatSessions();
+  return idbLoadChatSessions(before);
 }
 
-export async function saveChatSession(session: ChatSession): Promise<ChatSession[]> {
+export async function saveChatSession(session: ChatSession): Promise<void> {
   if (isSupabaseConfigured()) {
     const sb = getSupabaseClient();
-    if (!sb) return [];
+    if (!sb) throw new Error('Supabase unavailable');
     const { data: userRes } = await sb.auth.getUser();
-    if (!userRes.user) return [];
+    if (!userRes.user) throw new Error('Sign-in required');
     const { error } = await sb.from('uxz_chats').upsert({
       id: session.id,
       user_id: userRes.user.id,
@@ -3664,7 +3685,7 @@ export async function saveChatSession(session: ChatSession): Promise<ChatSession
       updated_at: session.updatedAt,
     });
     if (error) throw new Error(error.message);
-    return fetchChatSessions();
+    return;
   }
 
   const hasBackend = await detectBackend();
@@ -3674,29 +3695,28 @@ export async function saveChatSession(session: ChatSession): Promise<ChatSession
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(session),
     });
-    if (!res.ok) return [];
-    const data = (await res.json()) as { sessions?: ChatSession[] };
-    return data.sessions ?? [];
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    return;
   }
   return idbSaveChatSession(session);
 }
 
-export async function deleteChatSession(id: string): Promise<ChatSession[]> {
+export async function deleteChatSession(id: string): Promise<void> {
   if (isSupabaseConfigured()) {
     const sb = getSupabaseClient();
-    if (!sb) return [];
+    if (!sb) throw new Error('Supabase unavailable');
     const { data: userRes } = await sb.auth.getUser();
-    if (!userRes.user) return [];
-    await sb.from('uxz_chats').delete().eq('user_id', userRes.user.id).eq('id', id);
-    return fetchChatSessions();
+    if (!userRes.user) throw new Error('Sign-in required');
+    const { error } = await sb.from('uxz_chats').delete().eq('user_id', userRes.user.id).eq('id', id);
+    if (error) throw new Error(error.message);
+    return;
   }
 
   const hasBackend = await detectBackend();
   if (hasBackend) {
     const res = await fetch(`./api/chats/${encodeURIComponent(id)}`, { method: 'DELETE' });
-    if (!res.ok) return [];
-    const data = (await res.json()) as { sessions?: ChatSession[] };
-    return data.sessions ?? [];
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    return;
   }
   return idbDeleteChatSession(id);
 }
@@ -3707,13 +3727,15 @@ export async function clearChatSessions(): Promise<ChatSession[]> {
     if (!sb) return [];
     const { data: userRes } = await sb.auth.getUser();
     if (!userRes.user) return [];
-    await sb.from('uxz_chats').delete().eq('user_id', userRes.user.id);
+    const { error } = await sb.from('uxz_chats').delete().eq('user_id', userRes.user.id);
+    if (error) throw new Error(error.message);
     return [];
   }
 
   const hasBackend = await detectBackend();
   if (hasBackend) {
-    await fetch('./api/chats', { method: 'DELETE' });
+    const res = await fetch('./api/chats', { method: 'DELETE' });
+    if (!res.ok) throw new Error('HTTP ' + res.status);
     return [];
   }
   await idbClearChatSessions();

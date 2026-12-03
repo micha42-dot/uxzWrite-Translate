@@ -53,7 +53,7 @@ export interface StyleOption {
   label: string;
 }
 
-export type SearchProviderId = 'tavily' | 'brave' | 'serper' | 'exa' | 'searxng';
+export type SearchProviderId = 'tavily' | 'brave' | 'serper' | 'exa' | 'langsearch' | 'searxng';
 
 export interface SearchStatusInfo {
   configured: boolean;
@@ -233,6 +233,7 @@ export interface WritingRule {
 }
 
 export interface WorkspaceSettings {
+  additionalSearchProviders?: SearchProviderId[];
   defaultSourceLang: SourceLanguageId;
   defaultTargetLang: TargetLanguageId;
   enabledLanguages: TargetLanguageId[];
@@ -308,6 +309,7 @@ export interface ChatAttachment {
 }
 
 export interface ChatReplyVersion {
+  interrupted?: boolean;
   content: string;
   reasoning?: string;
   sources?: ChatSearchSource[];
@@ -318,6 +320,7 @@ export interface ChatReplyVersion {
 }
 
 export interface ChatMessage {
+  interrupted?: boolean;
   id: string;
   role: 'user' | 'assistant';
   content: string;
@@ -326,6 +329,7 @@ export interface ChatMessage {
   searchQuery?: string;
   attachments?: ChatAttachment[];
   draftContext?: string;
+  correctionDraft?: string;
   versions?: ChatReplyVersion[];
   activeVersionIndex?: number;
   model?: string;

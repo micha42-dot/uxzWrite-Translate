@@ -1,117 +1,55 @@
+import { CHAT_PAGE_SIZE, type ChatCursor } from './chatPages';
 import type { ChatSession } from '../types';
 
-const DB_NAME = 'uxz_chat_db';
-const DB_VERSION = 1;
-const STORE_NAME = 'sessions';
-const MAX_STATIC_CHAT_SESSIONS = 40;
-
-let fallbackSessions: ChatSession[] = [];
+const STORE = 'sessions';
 
 function openChatDb(): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
-    if (typeof window === 'undefined' || !('indexedDB' in window)) {
-      reject(new Error('IndexedDB unavailable'));
-      return;
-    }
-    const req = window.indexedDB.open(DB_NAME, DB_VERSION);
-    req.onupgradeneeded = () => {
-      const db = req.result;
-      if (!db.objectStoreNames.contains(STORE_NAME)) {
-        db.createObjectStore(STORE_NAME, { keyPath: 'id' });
-      }
+    const request = indexedDB.open('uxz_chat_db', 2);
+    request.onupgradeneeded = () => {
+      const db = request.result;
+      const store = db.objectStoreNames.contains(STORE)
+        ? request.transaction!.objectStore(STORE)
+        : db.createObjectStore(STORE, { keyPath: 'id' });
+      store.createIndex('by_update', ['updatedAt', 'id']);
     };
-    req.onsuccess = () => resolve(req.result);
-    req.onerror = () => reject(req.error || new Error('IndexedDB open error'));
+    request.onblocked = () => reject(new Error('Please close other üxz tabs to update the chat history.'));
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error);
   });
 }
 
-function sortSessionsDesc(list: ChatSession[]): ChatSession[] {
-  return [...list]
-    .sort((a, b) => Date.parse(b.updatedAt || b.createdAt) - Date.parse(a.updatedAt || a.createdAt))
-    .slice(0, MAX_STATIC_CHAT_SESSIONS);
-}
-
-export async function idbLoadChatSessions(): Promise<ChatSession[]> {
+export async function idbLoadChatSessions(before?: ChatCursor): Promise<ChatSession[]> {
+  const db = await openChatDb();
   try {
-    const db = await openChatDb();
     return await new Promise<ChatSession[]>((resolve, reject) => {
-      const tx = db.transaction(STORE_NAME, 'readonly');
-      const store = tx.objectStore(STORE_NAME);
-      const req = store.getAll();
-      req.onsuccess = () => {
-        const rows = Array.isArray(req.result) ? (req.result as ChatSession[]) : [];
-        const sorted = sortSessionsDesc(rows);
-        fallbackSessions = sorted;
-        resolve(sorted);
+      const tx = db.transaction(STORE, 'readonly');
+      const bound = before ? IDBKeyRange.upperBound([before.updatedAt, before.id], true) : undefined;
+      const cursor = tx.objectStore(STORE).index('by_update').openCursor(bound, 'prev');
+      const rows: ChatSession[] = [];
+      cursor.onsuccess = () => {
+        if (!cursor.result) return;
+        rows.push(cursor.result.value);
+        if (rows.length < CHAT_PAGE_SIZE) cursor.result.continue();
       };
-      req.onerror = () => reject(req.error);
+      tx.oncomplete = () => resolve(rows);
+      tx.onabort = () => reject(tx.error);
     });
-  } catch {
-    return fallbackSessions;
-  }
+  } finally { db.close(); }
 }
 
-export async function idbSaveChatSession(session: ChatSession): Promise<ChatSession[]> {
-  fallbackSessions = sortSessionsDesc([
-    session,
-    ...fallbackSessions.filter((s) => s.id !== session.id),
-  ]);
+async function writeChat(operation: (store: IDBObjectStore) => void): Promise<void> {
+  const db = await openChatDb();
   try {
-    const db = await openChatDb();
     await new Promise<void>((resolve, reject) => {
-      const tx = db.transaction(STORE_NAME, 'readwrite');
-      const store = tx.objectStore(STORE_NAME);
-      store.put(session);
-      const getAllReq = store.getAll();
-      getAllReq.onsuccess = () => {
-        const all = sortSessionsDesc(
-          Array.isArray(getAllReq.result) ? (getAllReq.result as ChatSession[]) : []
-        );
-        const keepIds = new Set(all.map((s) => s.id));
-        const rawList = Array.isArray(getAllReq.result) ? (getAllReq.result as ChatSession[]) : [];
-        for (const item of rawList) {
-          if (!keepIds.has(item.id)) {
-            store.delete(item.id);
-          }
-        }
-        fallbackSessions = all;
-      };
+      const tx = db.transaction(STORE, 'readwrite');
+      operation(tx.objectStore(STORE));
       tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error);
+      tx.onabort = () => reject(tx.error);
     });
-    return fallbackSessions;
-  } catch {
-    return fallbackSessions;
-  }
+  } finally { db.close(); }
 }
 
-export async function idbDeleteChatSession(id: string): Promise<ChatSession[]> {
-  fallbackSessions = fallbackSessions.filter((s) => s.id !== id);
-  try {
-    const db = await openChatDb();
-    await new Promise<void>((resolve, reject) => {
-      const tx = db.transaction(STORE_NAME, 'readwrite');
-      tx.objectStore(STORE_NAME).delete(id);
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error);
-    });
-    return await idbLoadChatSessions();
-  } catch {
-    return fallbackSessions;
-  }
-}
-
-export async function idbClearChatSessions(): Promise<void> {
-  fallbackSessions = [];
-  try {
-    const db = await openChatDb();
-    await new Promise<void>((resolve, reject) => {
-      const tx = db.transaction(STORE_NAME, 'readwrite');
-      tx.objectStore(STORE_NAME).clear();
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error);
-    });
-  } catch {
-    // ignore
-  }
-}
+export const idbSaveChatSession = (session: ChatSession) => writeChat(store => store.put(session));
+export const idbDeleteChatSession = (id: string) => writeChat(store => store.delete(id));
+export const idbClearChatSessions = () => writeChat(store => store.clear());

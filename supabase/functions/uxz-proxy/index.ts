@@ -3,10 +3,11 @@
 // - JWT + approval verification via Supabase Auth & uxz_profiles
 // - AES-256-GCM encrypted API key vault (uxz_server_secrets) + Deno.env secret fallback
 // - SSE streaming proxy for Chat, Rewrite, Translate, Analyze, Alternatives
-// - Live Web Search proxy (Tavily, Brave, Serper, Exa, SearXNG) with SSRF protection
+// - Live Web Search proxy (Tavily, LangSearch, Brave, Serper, Exa, SearXNG) with SSRF protection
 // - Admin endpoints for team key management, approvals, and invitations
 
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2.49.1';
+import { searchLangSearch } from '../_shared/langSearch.ts';
 
 type ApiProviderId =
   | 'openrouter'
@@ -23,7 +24,7 @@ type ApiProviderId =
   | 'cerebras'
   | 'custom';
 
-type SearchProviderId = 'tavily' | 'brave' | 'serper' | 'exa' | 'searxng';
+type SearchProviderId = 'tavily' | 'brave' | 'serper' | 'exa' | 'langsearch' | 'searxng';
 
 interface ProviderSpec {
   id: ApiProviderId;
@@ -148,6 +149,7 @@ const SEARCH_ENV_KEYS: Record<SearchProviderId, string> = {
   brave: 'BRAVE_SEARCH_API_KEY',
   serper: 'SERPER_API_KEY',
   exa: 'EXA_API_KEY',
+  langsearch: 'LANGSEARCH_API_KEY',
   searxng: 'SEARXNG_BASE_URL',
 };
 
@@ -597,6 +599,13 @@ Deno.serve(async (req: Request) => {
           .eq('id', secretId)
           .maybeSingle();
 
+        if (kind === 'search' && provider === 'langsearch' && apiKey) {
+          try {
+            await searchLangSearch(apiKey, 'test', 1);
+          } catch (err) {
+            return jsonRes({ error: err instanceof Error ? err.message : 'LangSearch verification failed.' }, 400);
+          }
+        }
         const encryptedKey = apiKey ? await encryptSecret(apiKey) : existingRow?.encrypted_key || '';
         const keyPreview = apiKey ? maskKey(apiKey) : existingRow?.key_preview || '';
         if (!encryptedKey && provider !== 'custom' && provider !== 'searxng') {
@@ -761,6 +770,11 @@ Deno.serve(async (req: Request) => {
       const creds = await resolveSearchCredentials(secrets, targetSearch);
       if (!creds.configured) {
         return jsonRes({ error: 'Keine Websuche-API im Team-Vault hinterlegt.', code: 'SEARCH_NOT_CONFIGURED' }, 401);
+      }
+
+      if (targetSearch === 'langsearch') {
+        const sources = await searchLangSearch(creds.apiKey, query, maxResults);
+        return jsonRes({ provider: targetSearch, query, sources });
       }
 
       if (targetSearch === 'tavily') {

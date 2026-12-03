@@ -1,3 +1,4 @@
+import type { splitCorrectedDraftSection } from '../lib/correctedDraft';
 import { Fragment, useState } from 'react';
 import type { ReactNode } from 'react';
 import { Check, Copy, Languages, PenLine } from 'lucide-react';
@@ -470,68 +471,16 @@ function renderBlocks(markdown: string, sources?: ChatSearchSource[]): ReactNode
   return elements;
 }
 
-const CORRECTED_HEADING_REGEX =
-  /^(?:#{1,4}\s*|\*\*\s*)?(Korrigierte Fassung|Korrigierter Text|Überarbeitete Fassung|Corrected Draft|Corrected Version|Revised Draft)(?:\s*\([^)\n]*\))?\s*:?\s*(?:\*\*)?$/i;
-
-function splitCorrectedDraftSection(markdown: string): {
-  analysis: string;
-  correctedTitle: string;
-  correctedBody: string;
-} | null {
-  const lines = markdown.replace(/\r\n/g, '\n').split('\n');
-  let insideFence = false;
-  let splitIdx = -1;
-  let matchedTitle = '';
-
-  for (let i = 0; i < lines.length; i++) {
-    const trimmed = lines[i].trim();
-    if (trimmed.startsWith('```')) {
-      insideFence = !insideFence;
-      continue;
-    }
-    if (insideFence) continue;
-    const m = trimmed.match(CORRECTED_HEADING_REGEX);
-    if (m) {
-      splitIdx = i;
-      matchedTitle = m[1];
-      break;
-    }
-  }
-
-  if (splitIdx === -1) return null;
-
-  // Trim trailing horizontal rules / blank lines from the research section above
-  const beforeLines = lines.slice(0, splitIdx);
-  while (
-    beforeLines.length > 0 &&
-    (beforeLines[beforeLines.length - 1].trim() === '' ||
-      /^(-{3,}|\*{3,}|_{3,})$/.test(beforeLines[beforeLines.length - 1].trim()))
-  ) {
-    beforeLines.pop();
-  }
-
-  // Unwrap a single outer ``` fence inside the corrected draft if the model wrapped it
-  let bodyText = lines.slice(splitIdx + 1).join('\n').trim();
-  const singleFence = bodyText.match(/^```(?:markdown|md|txt|text)?\n([\s\S]*?)\n```$/i);
-  if (singleFence) {
-    bodyText = singleFence[1].trim();
-  }
-
-  return {
-    analysis: beforeLines.join('\n').trim(),
-    correctedTitle: matchedTitle,
-    correctedBody: bodyText,
-  };
-}
-
 export function ChatMarkdown({
   content,
+  split,
   sources,
   isStreaming,
   onSendToEditor,
   onSendToTranslate,
 }: {
   content: string;
+  split: ReturnType<typeof splitCorrectedDraftSection>;
   sources?: ChatSearchSource[];
   isStreaming?: boolean;
   onSendToEditor?: (text: string) => void;
@@ -540,8 +489,6 @@ export function ChatMarkdown({
   const { uiLang } = useUiLang();
   const isEn = uiLang === 'en';
   const [copiedDraft, setCopiedDraft] = useState(false);
-
-  const split = splitCorrectedDraftSection(content);
 
   async function handleCopyDraft(text: string) {
     try {
@@ -561,7 +508,7 @@ export function ChatMarkdown({
     <div className="text-[14.5px] leading-relaxed break-words space-y-4">
       {split.analysis && <div>{renderBlocks(split.analysis, sources)}</div>}
 
-      <div className="rounded-xl border border-neutral-300 dark:border-neutral-700 bg-neutral-50/90 dark:bg-[#0D131E] overflow-hidden shadow-xs">
+      <section aria-label={split.correctedTitle} className="rounded-xl border border-neutral-300 dark:border-neutral-700 bg-neutral-50/90 dark:bg-[#0D131E] overflow-hidden shadow-xs">
         <div className="px-4 py-2.5 border-b border-neutral-200 dark:border-neutral-800 bg-white/90 dark:bg-[#080B10] flex flex-wrap items-center justify-between gap-2">
           <span className="inline-flex items-center gap-2 text-xs font-semibold tracking-tight text-neutral-900 dark:text-neutral-100">
             <span className="w-2 h-2 rounded-full bg-emerald-500 shrink-0" />
@@ -610,12 +557,19 @@ export function ChatMarkdown({
 
         <div className="px-4 py-3.5 text-neutral-900 dark:text-neutral-100">
           {split.correctedBody ? (
-            renderBlocks(split.correctedBody, sources)
+            <textarea
+              aria-label={split.correctedTitle}
+              readOnly
+              value={split.correctedBody}
+              rows={Math.min(16, Math.max(3, split.correctedBody.split('\n').length))}
+              className="block field-sizing-content min-h-20 max-h-[60vh] w-full resize-y bg-transparent leading-relaxed focus-visible:outline-offset-2"
+            />
           ) : (
             <p className="text-xs text-neutral-400 italic">…</p>
           )}
         </div>
-      </div>
+      </section>
+      {split.after && <div>{renderBlocks(split.after, sources)}</div>}
     </div>
   );
 }

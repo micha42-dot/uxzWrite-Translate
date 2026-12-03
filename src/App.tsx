@@ -47,7 +47,7 @@ import {
   getSupabaseClient,
   isSupabaseConfigured,
 } from './lib/supabaseClient';
-import { DEFAULT_STARTER_RULES } from './types';
+import { DEFAULT_STARTER_RULES, DEFAULT_WORKSPACE_SETTINGS } from './types';
 import type {
   ApiProviderId,
   ChangeItem,
@@ -547,6 +547,7 @@ export default function App() {
         <Suspense fallback={null}>
           <div className={activeTab === 'chat' ? 'flex-1 flex min-h-0 w-full' : 'hidden'}>
             <ChatWorkspace
+              onOpenEditor={() => handleSelectTab('editor')}
               draftText={sourceText}
               onChangeDraft={(text) => {
                 setSourceText(text);
@@ -661,6 +662,11 @@ export default function App() {
       <OpenRouterDrawer
         open={settingsOpen}
         initialTab={settingsTab}
+        additionalSearchProviders={preferences.settings?.additionalSearchProviders ?? []}
+        onChangeAdditionalSearchProviders={(additionalSearchProviders) => handleUpdatePreferences({
+          ...preferences,
+          settings: { ...DEFAULT_WORKSPACE_SETTINGS, ...preferences.settings, additionalSearchProviders },
+        })}
         onClose={() => setSettingsOpen(false)}
         status={status}
         models={models}

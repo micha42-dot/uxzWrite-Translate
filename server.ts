@@ -1,3 +1,6 @@
+import { CHAT_PAGE_SIZE, compareChats } from './src/lib/chatPages.ts';
+import { CORRECTION_OUTPUT_INSTRUCTION } from './src/lib/correctedDraft.ts';
+import { searchLangSearch } from './supabase/functions/_shared/langSearch.ts';
 import { DEFAULT_CHAT_PROMPT, SEARCH_PLAN_PROMPT, parseSearchPlan } from './src/lib/chatContext.ts';
 import crypto from 'node:crypto';
 import dns from 'node:dns/promises';
@@ -565,6 +568,7 @@ function getEnvApiKeyForSearchProvider(provider: SearchProviderId): string {
     brave: ['BRAVE_SEARCH_API_KEY'],
     serper: ['SERPER_API_KEY'],
     exa: ['EXA_API_KEY'],
+    langsearch: ['LANGSEARCH_API_KEY'],
     searxng: ['SEARXNG_BASE_URL'],
   };
   for (const varName of envMap[provider] || []) {
@@ -640,7 +644,7 @@ function resolveSearchAuth(req: Request, providerOverride?: SearchProviderId): R
   );
 
   if (provider === 'searxng') {
-    const sessionOrHeaderKey = sanitizeSearchApiKey(parsed?.searchKeys?.searxng || headerKey || '');
+    const sessionOrHeaderKey = sanitizeSearchApiKey(parsed?.searchKeys?.searxng || (headerProvider === 'searxng' ? headerKey : ''));
     const source: SearchStatusInfo['source'] = parsed?.searxngUrl
       ? 'session'
       : headerSearxngUrl
@@ -874,6 +878,7 @@ interface StoredWritingRule {
 }
 
 interface StoredWorkspaceSettings {
+  additionalSearchProviders?: SearchProviderId[];
   defaultSourceLang: string;
   defaultTargetLang: string;
   enabledLanguages: string[];
@@ -990,6 +995,9 @@ function sanitizeSettings(raw: unknown): StoredWorkspaceSettings {
     defaultSourceLang,
     defaultTargetLang,
     enabledLanguages: finalEnabled,
+    additionalSearchProviders: Array.isArray(s.additionalSearchProviders)
+      ? [...new Set(s.additionalSearchProviders.filter(isValidSearchProviderId))]
+      : [],
     defaultWriteMode,
     defaultWriteStyle,
     defaultTranslationTone,
@@ -1387,6 +1395,10 @@ async function executeSearchServer(params: {
   const maxResults = Math.min(8, Math.max(1, params.maxResults || 5));
   if (!query) return [];
 
+  if (params.provider === 'langsearch') {
+    return searchLangSearch(params.apiKey || '', query, maxResults, params.signal);
+  }
+
   if (params.provider === 'tavily') {
     const res = await fetch('https://api.tavily.com/search', {
       method: 'POST',
@@ -1591,10 +1603,9 @@ function sanitizeChatSession(raw: unknown): ChatSession | null {
   const rawMessages = Array.isArray(obj.messages) ? obj.messages : [];
   const messages = rawMessages
     .filter((m): m is Record<string, unknown> => Boolean(m && typeof m === 'object'))
-    .slice(-120)
     .map((m) => {
       const role: 'user' | 'assistant' = m.role === 'assistant' ? 'assistant' : 'user';
-      const content = typeof m.content === 'string' ? m.content.slice(0, 80000) : '';
+      const content = typeof m.content === 'string' ? m.content : '';
       const msgId = typeof m.id === 'string' && m.id.trim() ? m.id.slice(0, 80) : crypto.randomUUID();
       const reasoning = typeof m.reasoning === 'string' && m.reasoning ? m.reasoning.slice(0, 40000) : undefined;
       const model = typeof m.model === 'string' ? m.model.slice(0, 120) : undefined;
@@ -1635,7 +1646,9 @@ function sanitizeChatSession(raw: unknown): ChatSession | null {
       if (selectedVersion && !keptVersions.includes(selectedVersion)) keptVersions[0] = selectedVersion;
       const versions = keptVersions.length
         ? keptVersions.map((v) => ({
-              content: typeof v.content === 'string' ? v.content.slice(0, 80000) : '',
+              content: typeof v.content === 'string' ? v.content : '',
+              interrupted: v.interrupted === true || undefined,
+              searchQuery: typeof v.searchQuery === 'string' ? v.searchQuery.slice(0, 300) : undefined,
               reasoning: typeof v.reasoning === 'string' ? v.reasoning.slice(0, 40000) : undefined,
               model: typeof v.model === 'string' ? v.model.slice(0, 120) : undefined,
               createdAt: typeof v.createdAt === 'string' ? v.createdAt : createdAt,
@@ -1655,6 +1668,8 @@ function sanitizeChatSession(raw: unknown): ChatSession | null {
         sources,
         searchQuery,
         attachments,
+        interrupted: m.interrupted === true || undefined,
+        correctionDraft: typeof m.correctionDraft === 'string' ? m.correctionDraft : undefined,
         draftContext: typeof m.draftContext === 'string' ? m.draftContext.slice(0, 32000) : undefined,
         versions,
         activeVersionIndex,
@@ -1679,26 +1694,20 @@ function sanitizeChatSession(raw: unknown): ChatSession | null {
 function readChats(sid: string): ChatSession[] {
   const filePath = getChatsFilePath(sid);
   if (!fs.existsSync(filePath)) return [];
-  try {
-    const raw = fs.readFileSync(filePath, 'utf8');
-    const parsed = JSON.parse(raw);
-    if (!Array.isArray(parsed)) return [];
-    return parsed
-      .map(sanitizeChatSession)
-      .filter((s): s is ChatSession => Boolean(s))
-      .sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt))
-      .slice(0, 40);
-  } catch {
-    return [];
-  }
+  const raw = fs.readFileSync(filePath, 'utf8');
+  const parsed = JSON.parse(raw);
+  if (!Array.isArray(parsed)) throw new Error('Invalid chat history');
+  return parsed
+    .map(sanitizeChatSession)
+    .filter((s): s is ChatSession => Boolean(s))
+    .sort(compareChats);
 }
 
 function writeChats(sid: string, sessions: ChatSession[]) {
   const filePath = getChatsFilePath(sid);
-  const sorted = [...sessions]
-    .sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt))
-    .slice(0, 40);
-  fs.writeFileSync(filePath, JSON.stringify(sorted), 'utf8');
+  const temporary = filePath + '.tmp';
+  fs.writeFileSync(temporary, JSON.stringify(sessions), 'utf8');
+  fs.renameSync(temporary, filePath);
 }
 
 async function fetchProviderChatWithRetry(params: {
@@ -3305,6 +3314,7 @@ async function startServer() {
     } else {
       systemParts.push(DEFAULT_CHAT_PROMPT);
     }
+    if (req.body.sectionBatch !== true) systemParts.push(CORRECTION_OUTPUT_INSTRUCTION);
     if (applyPreferences) {
       const activePreferences = bodyPreferences ? sanitizePreferences(bodyPreferences) : readPreferences(sid);
       const customBlock = buildGlossaryAndRulesPromptBlock(activePreferences);
@@ -3534,7 +3544,12 @@ async function startServer() {
 
   app.get('/api/chats', (req: Request, res: Response) => {
     const sid = ensureSessionId(req, res);
-    res.json({ sessions: readChats(sid) });
+    const { before, id } = req.query;
+    const cursor = typeof before === 'string' && Number.isFinite(Date.parse(before)) && typeof id === 'string'
+      ? { updatedAt: before, id } : null;
+    const rows = readChats(sid);
+    const page = cursor ? rows.filter(row => compareChats(row, cursor) > 0) : rows;
+    res.json({ sessions: page.slice(0, CHAT_PAGE_SIZE) });
   });
 
   app.put('/api/chats/:id', (req: Request, res: Response) => {
@@ -3561,7 +3576,7 @@ async function startServer() {
     const existing = readChats(sid);
     const next = existing.filter((s) => s.id !== paramId);
     writeChats(sid, next);
-    res.json({ sessions: next });
+    res.json({ sessions: next.slice(0, CHAT_PAGE_SIZE) });
   });
 
   app.delete('/api/chats', (req: Request, res: Response) => {

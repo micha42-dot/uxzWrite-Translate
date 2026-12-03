@@ -36,6 +36,8 @@ export type DrawerTab = 'llm' | 'search';
 interface OpenRouterDrawerProps {
   open: boolean;
   initialTab?: DrawerTab;
+  additionalSearchProviders: SearchProviderId[];
+  onChangeAdditionalSearchProviders: (providers: SearchProviderId[]) => Promise<void>;
   onClose: () => void;
   status: OpenRouterStatus;
   models: OpenRouterModel[];
@@ -50,6 +52,8 @@ interface OpenRouterDrawerProps {
 export function OpenRouterDrawer({
   open,
   initialTab = 'llm',
+  additionalSearchProviders,
+  onChangeAdditionalSearchProviders,
   onClose,
   status,
   models,
@@ -386,6 +390,20 @@ export function OpenRouterDrawer({
 
   const searchDef = getSearchProviderDefinition(searchProviderInput);
 
+  async function toggleAdditionalProvider(id: SearchProviderId, checked: boolean) {
+    setSavingSearch(true);
+    setSearchError(null);
+    try {
+      await onChangeAdditionalSearchProviders(checked
+        ? [...additionalSearchProviders, id]
+        : additionalSearchProviders.filter((item) => item !== id));
+    } catch {
+      setSearchError(isEn ? 'Could not save search providers.' : 'Suchanbieter konnten nicht gespeichert werden.');
+    } finally {
+      setSavingSearch(false);
+    }
+  }
+
   async function handleSelectSearchProvider(nextSearchProvider: SearchProviderId) {
     setSearchProviderInput(nextSearchProvider);
     setSearchError(null);
@@ -536,7 +554,7 @@ export function OpenRouterDrawer({
                     htmlFor="search-provider-select"
                     className="text-sm font-medium text-slate-800 dark:text-slate-200"
                   >
-                    {isEn ? 'Web Search Provider (for Chat)' : 'Such-API für Chat-Recherche'}
+                    {isEn ? 'Default search provider' : 'Standardanbieter für die Websuche'}
                   </label>
                   <a
                     href={searchDef.docsUrl}
@@ -596,11 +614,29 @@ export function OpenRouterDrawer({
                 )}
               </div>
 
+              {status.search && status.search.configuredProviders.some((id) => id !== status.search?.provider) && (
+                <fieldset className="space-y-2" disabled={savingSearch}>
+                  <legend className="text-sm font-medium">{isEn ? 'Also search in parallel' : 'Zusätzlich parallel durchsuchen'}</legend>
+                  <div className="flex flex-wrap gap-x-4 gap-y-2">
+                    {status.search.configuredProviders.filter((id) => id !== status.search?.provider).map((id) => (
+                      <label key={id} className="inline-flex items-center gap-2 text-sm">
+                        <input type="checkbox" checked={additionalSearchProviders.includes(id)}
+                          onChange={(e) => void toggleAdditionalProvider(id, e.target.checked)} />
+                        {getSearchProviderDefinition(id).name}
+                      </label>
+                    ))}
+                  </div>
+                  <p className="text-xs text-neutral-500 dark:text-neutral-400">
+                    {isEn ? 'Each selected provider receives the query and uses its own quota.' : 'Jeder ausgewählte Anbieter erhält die Suchanfrage und nutzt sein eigenes Kontingent.'}
+                  </p>
+                </fieldset>
+              )}
+
               {!isSupabaseMode && status.backendAvailable === false && !searchDef.corsFriendlyStatic && (
                 <div className="p-3 rounded-md border border-amber-300/80 dark:border-amber-800/70 bg-amber-50/70 dark:bg-amber-950/30 text-xs text-amber-900 dark:text-amber-200 leading-relaxed">
                   {isEn
-                    ? `${searchDef.name} blocks direct browser CORS requests in static hosting. Use Tavily, Exa, or SearXNG (with CORS), or run üxz in Node server mode.`
-                    : `${searchDef.name} blockiert direkte Browser-Anfragen (CORS) auf statischem Hosting. Nutze im Browser-Modus Tavily, Exa oder SearXNG — oder starte den Node-Server.`}
+                    ? `For ${searchDef.name}, use the Node server or Supabase proxy if your browser blocks the direct request.`
+                    : `Falls dein Browser die direkte Anfrage an ${searchDef.name} blockiert, nutze den Node-Server oder den Supabase-Proxy.`}
                 </div>
               )}
 

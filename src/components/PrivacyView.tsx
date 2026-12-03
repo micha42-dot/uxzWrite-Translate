@@ -210,8 +210,8 @@ export function PrivacyView({
             {
               key: 'openrouter_dual_review / uxz_search_*',
               desc: isEn
-                ? 'Two-Person Review state plus your selected Web Search provider (Tavily, Brave, Serper, Exa, SearXNG) and search API key in static mode.'
-                : 'Zwei-Augen-Prinzip-Status sowie dein gewählter Websuche-Anbieter (Tavily, Brave, Serper, Exa, SearXNG) inkl. Such-Key im statischen Betrieb.',
+                ? 'Two-Person Review state, selected web search providers and their API keys in static mode. Each selected provider receives the search query.'
+                : 'Zwei-Augen-Prinzip-Status, ausgewählte Suchanbieter und deren API-Schlüssel im statischen Betrieb. Jeder ausgewählte Anbieter erhält die Suchanfrage.',
             },
             {
               key: 'IndexedDB (uxz_chat_db)',
