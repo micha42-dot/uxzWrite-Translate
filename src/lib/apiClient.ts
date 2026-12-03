@@ -1,3 +1,4 @@
+import { DEFAULT_CHAT_PROMPT, SEARCH_PLAN_PROMPT, documentExcerpt, isBareFollowUp, parseSearchPlan } from './chatContext';
 import {
   API_PROVIDERS,
   getProviderDefinition,
@@ -2184,62 +2185,19 @@ export async function streamRewriteRequest(params: {
   return { ok: false, error: 'Anfrage-Limit überschritten. Bitte kurz warten.', isRateLimit: true };
 }
 
-function getDefaultChatSystemPrompt(): string {
-  if (isEnglishUi()) {
-    return [
-      'You are a precise research, fact-checking, and copy-editing tool for journalists inside üxz Write & Translate. Answer directly in the user’s language — crisp, factual, zero fluff.',
-      'Whenever an article, draft, or passage is pasted (especially for fact-checking or editing):',
-      '1. **Research Notes (brief, bullet points only — no filler)**:\n- No intro, no outro, no repeating entire paragraphs, no lecturing or meta-commentary.\n- List only verifiable claims (names, titles/roles, dates, numbers, quotes, places, facts) as ultra-short bullets (max 1 crisp sentence per item).\n- Start each bullet with **Verified**, **Correction needed**, or **Unverified** followed by the core fact/correction and individual inline citations like [1] [2] (never grouped ranges like [1]–[5]). Never claim to have verified anything unsupported by the provided sources.\n- NEVER insert unsolicited extra facts, background context, or know-it-all elaborations into the Corrected Draft — if genuinely helpful, only propose them briefly here as a separate **Suggestion** bullet.',
-      '2. **Clearly Separated Corrected Draft**:\n- Immediately after the research notes, insert a separator and this exact heading on its own line:\n---\n## Corrected Draft\n- Below that heading, output ONLY the corrected text in the author’s exact voice, tone, rhythm, structure, and length.\n- Fix ONLY spelling, grammar, punctuation, clear phrasing slips, and verified factual errors — without rewriting into generic AI prose.\n- NEVER add unsolicited new information, background context, explanations, or extra sentences the author did not ask for.\n- Do NOT include citation brackets like [1] or commentary inside the Corrected Draft so it is ready to copy verbatim.',
-      'If the user asks a general research question without pasting a draft, answer briefly and directly with individual citations [1] [2].',
-    ].join('\n\n');
-  }
-  return [
-    'Du bist ein präzises Recherche-, Faktenprüfungs- und Korrekturwerkzeug für Journalistinnen und Journalisten in üxz Write & Translate. Antworte direkt in der Sprache des Nutzers — knapp, sachlich, ohne Floskeln.',
-    'Wenn ein Artikel, Absatz oder Textentwurf eingefügt wird (insbesondere mit der Frage, ob er so stimmt, oder zur Prüfung):',
-    '1. **Recherche-Hinweise (nur knappe Stichpunkte, kein Gelaber)**:\n- Keine Einleitung, keine Schlussfloskeln, keine Wiederholung ganzer Absätze, keine Belehrungen.\n- Liste ausschließlich überprüfbare Einzelaussagen (Namen, Ämter/Titel, Daten, Zahlen, Zitate, Orte, Fakten) als ultrakurze Stichpunkte auf — maximal 1 knapper Satz pro Punkt.\n- Beginne jeden Punkt direkt mit **Bestätigt**, **Korrektur nötig** oder **Nicht verifizierbar**, nenne nur den Kernpunkt bzw. die Korrektur und zitiere Belege immer einzeln als [1] [2] (keine Sammelbereiche wie [1]–[5]). Behaupte niemals, etwas geprüft zu haben, das nicht in den Quellen steht.\n- Baue optionale Zusatzinfos, fehlenden Kontext oder weiterführende Fakten NIEMALS ungefragt in die korrigierte Fassung ein — sondern schlage sie höchstens hier kurz als eigenen Stichpunkt **Vorschlag** unverbindlich vor.',
-    '2. **Sichtbar abgegrenzte korrigierte Fassung**:\n- Beginne direkt nach den Recherche-Hinweisen mit einer Trennlinie und exakt dieser Überschrift auf einer eigenen Zeile:\n---\n## Korrigierte Fassung\n- Liefere darunter ausschließlich die korrigierte Fassung des ursprünglich eingefügten Textes — im exakten Duktus, Ton, Rhythmus, Satzbau und Umfang des Autors.\n- Korrigiere darin ausschließlich Rechtschreibung, Grammatik, Zeichensetzung, offensichtliche sprachliche Patzer sowie nachweislich falsche Fakten — ohne den Text in generischen KI-Stil umzuschreiben.\n- Erweitere den Text NIEMALS ungefragt um zusätzliche Hintergrundinfos, Erklärungen, Einordnungen, Details oder „Klugscheißerei“, die der Autor nicht geschrieben und nicht erfragt hat.\n- Setze im Text der korrigierten Fassung KEINE Quellennummern wie [1] und keine Kommentare davor oder danach, damit der Text direkt publikationsfertig übernommen werden kann.',
-    'Falls der Nutzer nur eine allgemeine Recherchefrage ohne Textentwurf stellt, antworte kurz und direkt mit einzelnen Quellenverweisen [1] [2].',
-    'Wenn der Nutzer in Folgeanweisungen (wie „weiter so“, „korrigierte Fassung“, „schreib das um“, „mach weiter“) auf den vorherigen Text oder Artikel im Chat-Verlauf Bezug nimmt, greife IMMER auf diesen Text aus dem bisherigen Chatverlauf zurück und liefere die angeforderte korrigierte Fassung bzw. Fortsetzung präzise unter Verwendung der Trennlinie --- und ## Korrigierte Fassung.',
-  ].join('\n\n');
-}
-
-function buildFallbackSearchQueries(rawText: string): string[] {
-  const cleaned = rawText
-    .replace(/^(stimmt\s+(dieser|der|das)\s+(artikel|text|entwurf)?\s*\??[:\-–]?|check\s+this\s*:?)/i, '')
-    .replace(/\s+/g, ' ')
-    .trim();
-  if (!cleaned) return [];
-  if (cleaned.length <= 140) return [cleaned];
-  const sentences = cleaned
-    .split(/(?<=[.!?])\s+/)
-    .map((s) => s.trim())
-    .filter((s) => s.length >= 18);
-  if (sentences.length === 0) return [cleaned.slice(0, 140)];
-  return sentences.slice(0, 3).map((s) => s.slice(0, 140));
-}
-
-export async function extractFactCheckQueries(params: {
+export async function planChatSearch(params: {
   text: string;
+  context: string;
   model: string;
   signal?: AbortSignal;
-}): Promise<string[]> {
+}): Promise<string[] | null> {
   const trimmed = params.text.trim();
-  if (!trimmed) return [];
-  if (trimmed.length <= 140 && !trimmed.includes('\n')) {
-    return [trimmed];
-  }
-
-  const snippet = trimmed.slice(0, 16000);
+  if (!trimmed || (!params.context && isBareFollowUp(trimmed))) return [];
+  const snippet = JSON.stringify({ latestRequest: documentExcerpt(trimmed, '', 9000), context: params.context.slice(0, 12000) });
   const activeProvider = memoryProvider;
   const def = getProviderDefinition(activeProvider);
 
-  const systemPrompt = [
-    'Du extrahierst für einen Journalisten-Faktencheck maximal 4 präzise Web-Suchanfragen aus dem gegebenen Text.',
-    'Decke die wichtigsten überprüfbaren Einzelaussagen ab (Namen, Ämter/Titel, Daten, Zahlen/Statistiken, Zitate, Ereignisse).',
-    'Jede Suchanfrage soll kurz, schlagwortbasiert (3–8 Wörter) und direkt suchmaschinen-tauglich sein.',
-    'Antworte ausschließlich als gültiges JSON ohne Markdown: {"queries":["...","..."]}.',
-  ].join('\n');
+  const systemPrompt = SEARCH_PLAN_PROMPT;
 
   try {
     if (isSupabaseConfigured()) {
@@ -2260,15 +2218,10 @@ export async function extractFactCheckQueries(params: {
         const raw = extractTextFromStaticJson(def.protocol, res.data);
         const cleaned = raw.replace(/^```json\s*/i, '').replace(/```$/i, '').trim();
         const parsed = JSON.parse(cleaned) as { queries?: unknown };
-        if (Array.isArray(parsed.queries)) {
-          const queries = parsed.queries
-            .filter((q): q is string => typeof q === 'string' && q.trim().length > 2)
-            .map((q) => q.trim().slice(0, 160))
-            .slice(0, 4);
-          if (queries.length > 0) return queries;
-        }
+        const queries = parseSearchPlan(parsed.queries);
+        if (queries !== null) return queries;
       }
-      return buildFallbackSearchQueries(trimmed);
+      return null;
     }
 
     const hasBackend = await detectBackend();
@@ -2284,20 +2237,15 @@ export async function extractFactCheckQueries(params: {
       });
       if (res.ok) {
         const data = (await res.json()) as { queries?: unknown };
-        if (Array.isArray(data.queries)) {
-          const queries = data.queries
-            .filter((q): q is string => typeof q === 'string' && q.trim().length > 2)
-            .map((q) => q.trim().slice(0, 160))
-            .slice(0, 4);
-          if (queries.length > 0) return queries;
-        }
+        const queries = parseSearchPlan(data.queries);
+        if (queries !== null) return queries;
       }
-      return buildFallbackSearchQueries(trimmed);
+      return null;
     }
 
     // Static BYOK mode
     const activeKey = getActiveApiKey(activeProvider);
-    if (!activeKey && !def.optionalKey) return buildFallbackSearchQueries(trimmed);
+    if (!activeKey && !def.optionalKey) return null;
     const targetModel = params.model || getActiveModelForProvider(activeProvider);
     const baseUrl = getActiveBaseUrl(activeProvider);
     let upstream: Response;
@@ -2348,19 +2296,14 @@ export async function extractFactCheckQueries(params: {
       const raw = extractTextFromStaticJson(def.protocol, json);
       const cleaned = raw.replace(/^```json\s*/i, '').replace(/```$/i, '').trim();
       const parsed = JSON.parse(cleaned) as { queries?: unknown };
-      if (Array.isArray(parsed.queries)) {
-        const queries = parsed.queries
-          .filter((q): q is string => typeof q === 'string' && q.trim().length > 2)
-          .map((q) => q.trim().slice(0, 160))
-          .slice(0, 4);
-        if (queries.length > 0) return queries;
-      }
+      const queries = parseSearchPlan(parsed.queries);
+      if (queries !== null) return queries;
     }
   } catch {
-    // Fall back gracefully to heuristic extraction
+    // A planning failure must never send unresolved conversation text to a search provider.
   }
 
-  return buildFallbackSearchQueries(trimmed);
+  return null;
 }
 
 export async function streamChatRequest(params: {
@@ -2388,7 +2331,7 @@ export async function streamChatRequest(params: {
     const supabaseActive = isSupabaseConfigured();
     const activePreferences = params.preferences ?? memoryPreferences;
     const supabaseSystemParts: string[] = [
-      params.systemPrompt?.trim() || getDefaultChatSystemPrompt(),
+      params.systemPrompt?.trim() || DEFAULT_CHAT_PROMPT,
     ];
     if (params.applyPreferences ?? true) {
       const block = buildGlossaryAndRulesPromptBlock(activePreferences);
@@ -2431,7 +2374,7 @@ export async function streamChatRequest(params: {
             body: JSON.stringify({
               provider: activeProvider,
               messages: params.messages,
-              systemPrompt: params.systemPrompt,
+              systemPrompt: params.systemPrompt?.trim() || DEFAULT_CHAT_PROMPT,
               applyPreferences: params.applyPreferences ?? true,
               temperature: params.temperature ?? 0.6,
               model: params.model,
@@ -2582,7 +2525,7 @@ export async function streamChatRequest(params: {
 
   const activePreferences = params.preferences ?? memoryPreferences;
   const systemParts: string[] = [
-    params.systemPrompt?.trim() || getDefaultChatSystemPrompt(),
+    params.systemPrompt?.trim() || DEFAULT_CHAT_PROMPT,
   ];
   if (params.applyPreferences ?? true) {
     const customBlock = buildGlossaryAndRulesPromptBlock(activePreferences);
@@ -3709,7 +3652,7 @@ export async function saveChatSession(session: ChatSession): Promise<ChatSession
     if (!sb) return [];
     const { data: userRes } = await sb.auth.getUser();
     if (!userRes.user) return [];
-    await sb.from('uxz_chats').upsert({
+    const { error } = await sb.from('uxz_chats').upsert({
       id: session.id,
       user_id: userRes.user.id,
       title: session.title,
@@ -3720,6 +3663,7 @@ export async function saveChatSession(session: ChatSession): Promise<ChatSession
       created_at: session.createdAt,
       updated_at: session.updatedAt,
     });
+    if (error) throw new Error(error.message);
     return fetchChatSessions();
   }
 

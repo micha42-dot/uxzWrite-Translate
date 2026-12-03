@@ -1,3 +1,5 @@
+import { documentExcerpt, documentRanges, factCheckPrompt, forkChat, isBareFollowUp, modelHistory, researchContext, sourceNotes } from '../lib/chatContext';
+import { ChatDraftPanel, type DraftSuggestion } from './ChatDraftPanel';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowDown,
@@ -35,7 +37,7 @@ import {
   clearChatSessions,
   deleteChatSession,
   executeWebSearch,
-  extractFactCheckQueries,
+  planChatSearch,
   fetchChatSessions,
   saveChatSession,
   streamChatRequest,
@@ -57,6 +59,8 @@ import type {
 interface ChatWorkspaceProps {
   status: OpenRouterStatus;
   preferences: WritingPreferences;
+  draftText: string;
+  onChangeDraft: (text: string) => void;
   onOpenSettings: (tab?: 'llm' | 'search') => void;
   onSendToEditor: (text: string) => void;
   onSendToTranslate: (text: string) => void;
@@ -119,7 +123,7 @@ function getEffectiveAssistantState(msg: ChatMessage): {
       content: v.content,
       reasoning: v.reasoning,
       model: v.model ?? msg.model,
-      sources: v.sources ?? msg.sources,
+      sources: v.sources,
       versionIndex: idx,
       versionCount: msg.versions.length,
     };
@@ -132,34 +136,6 @@ function getEffectiveAssistantState(msg: ChatMessage): {
     versionIndex: 0,
     versionCount: 1,
   };
-}
-
-function buildUserTurnWithContext(
-  msg: ChatMessage,
-  sources?: ChatSearchSource[],
-  searchProviderLabel?: string
-): string {
-  const parts: string[] = [];
-  if (msg.attachments && msg.attachments.length > 0) {
-    const attachedBlocks = msg.attachments
-      .map((a) => `### Datei: ${a.name}\n\`\`\`\n${a.content}\n\`\`\``)
-      .join('\n\n');
-    parts.push(`Angehängte Dateien:\n${attachedBlocks}`);
-  }
-  if (sources && sources.length > 0) {
-    const sourceLines = sources
-      .map((s, idx) => `[${idx + 1}] ${s.title} (${s.url})\n${s.snippet}`)
-      .join('\n\n');
-    parts.push(
-      `Aktuelle Live-Websuche-Ergebnisse (${searchProviderLabel || 'Web Search'}, beziehe dich bei Fakten mit [1], [2]… auf diese Quellen):\n${sourceLines}`
-    );
-  } else if (sources && sources.length === 0) {
-    parts.push(
-      `[Live-Websuche über ${searchProviderLabel || 'Web Search'} wurde ausgeführt, lieferte für diese exakte Formulierung jedoch 0 Treffer.]`
-    );
-  }
-  parts.push(msg.content);
-  return parts.join('\n\n');
 }
 
 function createEmptySession(title = 'Neuer Chat'): ChatSession {
@@ -178,6 +154,8 @@ function createEmptySession(title = 'Neuer Chat'): ChatSession {
 export function ChatWorkspace({
   status,
   preferences,
+  draftText,
+  onChangeDraft,
   onOpenSettings,
   onSendToEditor,
   onSendToTranslate,
@@ -204,6 +182,10 @@ export function ChatWorkspace({
   const [confirmClearChats, setConfirmClearChats] = useState(false);
   const [showScrollToBottom, setShowScrollToBottom] = useState(false);
 
+  const [draftOpen, setDraftOpen] = useState(false);
+  const [selection, setSelection] = useState({ start: 0, end: 0, text: '' });
+  const [suggestion, setSuggestion] = useState<DraftSuggestion | null>(null);
+  const [editSelection, setEditSelection] = useState(false);
   const [optionsOpen, setOptionsOpen] = useState(false);
   const [applyPreferences, setApplyPreferences] = useState(true);
   const [webSearchEnabled, setWebSearchEnabled] = useState<boolean>(() =>
@@ -256,12 +238,23 @@ export function ChatWorkspace({
     return sessions.find((s) => s.id === activeSessionId) ?? draftSession;
   }, [sessions, activeSessionId, draftSession]);
 
+  useEffect(() => {
+    setDraftOpen(false);
+    setEditSelection(false);
+    setSelection({ start: 0, end: 0, text: '' });
+  }, [activeSession.id]);
+
   const systemPresets = useMemo(
     () => [
       {
         id: 'default',
-        label: isEn ? 'Journalist: Fact-Check & Edit' : 'Journalist: Recherche & Lektorat',
+        label: isEn ? 'Conversation' : 'Gespräch',
         prompt: '',
+      },
+      {
+        id: 'factcheck',
+        label: isEn ? 'Fact-check draft' : 'Fakten prüfen',
+        prompt: factCheckPrompt(isEn),
       },
       {
         id: 'editor',
@@ -392,17 +385,25 @@ export function ChatWorkspace({
     isLastReasoningExpanded,
   ]);
 
-  const persistSessionState = useCallback(async (nextSession: ChatSession) => {
+  const pendingWrite = useRef(Promise.resolve());
+  const writeSession = useCallback((session: ChatSession) => {
+    pendingWrite.current = pendingWrite.current.then(async () => {
+      const saved = await saveChatSession(session);
+      if (!saved.some(s => s.id === session.id)) throw new Error();
+    }).catch(() => {
+      setChatError(isEn ? 'This conversation could not be saved.' : 'Dieses Gespräch konnte nicht gespeichert werden.');
+    });
+    return pendingWrite.current;
+  }, [isEn]);
+
+  const persistSessionState = useCallback((nextSession: ChatSession) => {
     setSessions((prev) => {
       const others = prev.filter((s) => s.id !== nextSession.id);
       return [nextSession, ...others].sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt));
     });
     setActiveSessionId(nextSession.id);
-    const savedList = await saveChatSession(nextSession).catch(() => []);
-    if (savedList.length > 0) {
-      setSessions(savedList);
-    }
-  }, []);
+    return writeSession(nextSession);
+  }, [writeSession]);
 
   function updateSessionMetadata(patch: Partial<Pick<ChatSession, 'title' | 'systemPrompt' | 'temperature'>>) {
     const updated: ChatSession = {
@@ -440,6 +441,7 @@ export function ChatWorkspace({
       abortRef.current?.abort();
     }
     setConfirmDeleteId((curr) => (curr === id ? null : curr));
+    await pendingWrite.current;
     const updated = await deleteChatSession(id);
     setSessions(updated);
     if (activeSessionId === id) {
@@ -454,6 +456,7 @@ export function ChatWorkspace({
 
   async function handleClearAllChats() {
     if (isStreaming) abortRef.current?.abort();
+    await pendingWrite.current;
     await clearChatSessions();
     setSessions([]);
     setActiveSessionId('');
@@ -488,7 +491,7 @@ export function ChatWorkspace({
           id: `att_${crypto.randomUUID().slice(0, 10)}`,
           name: file.name.slice(0, 120),
           size: file.size,
-          content: text.slice(0, 24000),
+          content: text,
         });
       } catch {
         // ignore unreadable file
@@ -499,7 +502,7 @@ export function ChatWorkspace({
     }
   }
 
-  async function runAssistantTurn(baseSession: ChatSession, targetAssistantMsgId: string) {
+  async function runAssistantTurn(baseSession: ChatSession, targetAssistantMsgId: string, editTarget?: Omit<DraftSuggestion, 'replacement'>) {
     if (!status.configured) {
       setChatError(
         isEn
@@ -526,154 +529,127 @@ export function ChatWorkspace({
 
     let liveSources: ChatSearchSource[] | undefined;
     let searchQueryUsed: string | undefined;
+    let searchFailed = false;
     const searchProviderLabel = searchDef?.name || status.search?.provider || 'Web Search';
     const webSearchActive = Boolean(webSearchEnabled && status.search?.configured);
 
-    const isShortFollowUp =
-      baseSession.messages.length > 2 &&
-      latestUserMsg &&
-      (latestUserMsg.content.trim().length < 80 ||
-        /^(weiter|weiter so|mach weiter|danke|super|ok|gut|noch mehr|mehr davon)/i.test(latestUserMsg.content.trim()));
-
-    if (isShortFollowUp) {
-      for (let p = baseSession.messages.length - 1; p >= 0; p--) {
-        const m = baseSession.messages[p];
-        if (m.role === 'assistant') {
-          const eff = getEffectiveAssistantState(m);
-          if (eff.sources && eff.sources.length > 0) {
-            liveSources = eff.sources;
-            break;
-          }
-        }
-      }
-    } else if (webSearchActive && latestUserMsg && latestUserMsg.content.trim().length > 0) {
-      setSearchingWeb(true);
-      const queries = await extractFactCheckQueries({
-        text: latestUserMsg.content,
-        model: status.model,
-        signal: controller.signal,
-      });
-      if (controller.signal.aborted) {
-        setSearchingWeb(false);
-        setIsStreaming(false);
-        setStreamingSessionId(null);
-        return;
-      }
-
-      const activeQueries = (queries.length > 0 ? queries : [latestUserMsg.content.trim().slice(0, 220)]).slice(0, 4);
-      searchQueryUsed = activeQueries.join(' · ');
-      const perQueryMax = activeQueries.length > 1 ? 4 : 5;
-
-      const results = await Promise.all(
-        activeQueries.map((q) => executeWebSearch(q, perQueryMax, controller.signal))
-      );
-      setSearchingWeb(false);
-      if (controller.signal.aborted) {
-        setIsStreaming(false);
-        setStreamingSessionId(null);
-        return;
-      }
-
-      const okResults = results.filter((r): r is Extract<(typeof results)[number], { ok: true }> => r.ok);
-      if (okResults.length === 0) {
-        const firstErr = results.find((r): r is Extract<(typeof results)[number], { ok: false }> => !r.ok);
-        setChatError(firstErr?.error || 'Websuche fehlgeschlagen.');
-        setIsStreaming(false);
-        setStreamingSessionId(null);
-        if (firstErr?.notConfigured) {
-          onOpenSettings('search');
-        }
-        return;
-      }
-
-      const seenUrls = new Set<string>();
-      const merged: ChatSearchSource[] = [];
-      for (const r of okResults) {
-        for (const src of r.sources) {
-          const normUrl = src.url.replace(/#.*$/, '');
-          if (seenUrls.has(normUrl)) continue;
-          seenUrls.add(normUrl);
-          merged.push(src);
-          if (merged.length >= 8) break;
-        }
-        if (merged.length >= 8) break;
-      }
-      liveSources = merged;
+    if (!latestUserMsg) {
+      setIsStreaming(false);
+      setStreamingSessionId(null);
+      return;
     }
+    const previousTurns = baseSession.messages.slice(0, actualUserIdx);
+    try {
+      if (webSearchActive && !editTarget && latestUserMsg.content.trim()) {
+        setSearchingWeb(true);
+        const queries = await planChatSearch({
+          text: latestUserMsg.content,
+          context: researchContext(previousTurns, latestUserMsg),
+          model: status.model,
+          signal: controller.signal,
+        });
+        if (controller.signal.aborted) return;
 
-    // Build payload history up to the last user message
-    const conversationMessages = baseSession.messages
-      .slice(0, actualUserIdx + 1)
-      .map((m, idx) => {
-        if (m.role === 'assistant') {
-          const eff = getEffectiveAssistantState(m);
-          return { role: 'assistant' as const, content: eff.content };
+        if (queries === null) {
+          searchFailed = true;
+          setChatError(isEn ? 'Search planning failed. Using the conversation so far.' : 'Die Suchplanung ist fehlgeschlagen. Die Antwort nutzt den bisherigen Verlauf.');
+        } else if (queries.length > 0) {
+          searchQueryUsed = queries.join(' · ');
+          const perQueryMax = queries.length > 1 ? 4 : 5;
+
+          const results = await Promise.all(
+            queries.map((q) => executeWebSearch(q, perQueryMax, controller.signal))
+          );
+          setSearchingWeb(false);
+          if (controller.signal.aborted) return;
+
+          const okResults = results.filter((r): r is Extract<(typeof results)[number], { ok: true }> => r.ok);
+          if (okResults.length === 0) {
+            const firstErr = results.find((r): r is Extract<(typeof results)[number], { ok: false }> => !r.ok);
+            searchFailed = true;
+            setChatError(firstErr?.error || (isEn ? 'Web search failed.' : 'Websuche fehlgeschlagen.'));
+          }
+
+          const seenUrls = new Set<string>();
+          const merged: ChatSearchSource[] = [];
+          for (const r of okResults) {
+            for (const src of r.sources) {
+              const normUrl = src.url.replace(/#.*$/, '');
+              if (seenUrls.has(normUrl)) continue;
+              seenUrls.add(normUrl);
+              merged.push(src);
+              if (merged.length >= 8) break;
+            }
+            if (merged.length >= 8) break;
+          }
+          liveSources = merged;
         }
-        return {
-          role: 'user' as const,
-          content: buildUserTurnWithContext(
-            m,
-            idx === actualUserIdx ? liveSources : undefined,
-            searchProviderLabel
-          ),
-        };
-      })
-      .filter((m) => m.content.trim().length > 0);
+        setSearchingWeb(false);
+      }
 
-    const updateAssistantPlaceholder = (patch: {
-      content?: string;
-      reasoning?: string;
-      done?: boolean;
-    }) => {
-      setSessions((prev) =>
-        prev.map((s) => {
-          if (s.id !== baseSession.id) return s;
-          return {
-            ...s,
-            updatedAt: new Date().toISOString(),
-            messages: s.messages.map((m) => {
-              if (m.id !== targetAssistantMsgId) return m;
-              if (m.versions && m.versions.length > 0) {
-                const idx = m.versions.length - 1;
-                const nextVersions = m.versions.map((v, i) =>
-                  i === idx
-                    ? {
-                        ...v,
-                        content: patch.content ?? v.content,
-                        reasoning: patch.reasoning !== undefined ? patch.reasoning : v.reasoning,
-                        sources: liveSources ?? v.sources,
-                      }
-                    : v
-                );
+      const previousReply = previousTurns.at(-1);
+      if (!searchQueryUsed && previousReply?.role === 'assistant' && isBareFollowUp(latestUserMsg.content)) {
+        liveSources = getEffectiveAssistantState(previousReply).sources;
+      }
+      const evidence = liveSources?.length
+        ? (searchQueryUsed ? 'New search results:' : 'Evidence from the previous answer. No fresh search:') + '\n' + sourceNotes(liveSources)
+        : searchFailed ? 'The search failed. Explain which claims remain unresolved using the evidence already in the conversation.'
+        : searchQueryUsed ? 'This search returned no sources.' : '';
+      const conversationMessages = modelHistory(previousTurns, latestUserMsg, evidence);
+
+      const updateAssistantPlaceholder = (patch: {
+        content?: string;
+        reasoning?: string;
+        done?: boolean;
+      }) => {
+        setSessions((prev) =>
+          prev.map((s) => {
+            if (s.id !== baseSession.id) return s;
+            return {
+              ...s,
+              updatedAt: new Date().toISOString(),
+              messages: s.messages.map((m) => {
+                if (m.id !== targetAssistantMsgId) return m;
+                if (m.versions && m.versions.length > 0) {
+                  const idx = m.versions.length - 1;
+                  const nextVersions = m.versions.map((v, i) =>
+                    i === idx
+                      ? {
+                          ...v,
+                          content: patch.content ?? v.content,
+                          reasoning: patch.reasoning !== undefined ? patch.reasoning : v.reasoning,
+                          sources: liveSources ?? v.sources,
+                        }
+                      : v
+                  );
+                  return {
+                    ...m,
+                    content: patch.content ?? m.content,
+                    reasoning: patch.reasoning !== undefined ? patch.reasoning : m.reasoning,
+                    sources: liveSources ?? m.sources,
+                    searchQuery: searchQueryUsed ?? m.searchQuery,
+                    versions: nextVersions,
+                    activeVersionIndex: idx,
+                  };
+                }
                 return {
                   ...m,
                   content: patch.content ?? m.content,
                   reasoning: patch.reasoning !== undefined ? patch.reasoning : m.reasoning,
                   sources: liveSources ?? m.sources,
                   searchQuery: searchQueryUsed ?? m.searchQuery,
-                  versions: nextVersions,
-                  activeVersionIndex: idx,
                 };
-              }
-              return {
-                ...m,
-                content: patch.content ?? m.content,
-                reasoning: patch.reasoning !== undefined ? patch.reasoning : m.reasoning,
-                sources: liveSources ?? m.sources,
-                searchQuery: searchQueryUsed ?? m.searchQuery,
-              };
-            }),
-          };
-        })
-      );
-    };
+              }),
+            };
+          })
+        );
+      };
 
-    // Attach search sources right away so user sees citations even while streaming
-    if (liveSources) {
-      updateAssistantPlaceholder({});
-    }
+      // Attach search sources right away so user sees citations even while streaming
+      if (liveSources) {
+        updateAssistantPlaceholder({});
+      }
 
-    try {
       const result = await streamChatRequest({
         messages: conversationMessages,
         systemPrompt: baseSession.systemPrompt,
@@ -681,7 +657,7 @@ export function ChatWorkspace({
         temperature: baseSession.temperature ?? 0.6,
         model: status.model,
         preferences,
-        webSearch: webSearchActive ? { active: true, provider: searchProviderLabel } : undefined,
+        webSearch: searchQueryUsed && liveSources?.length ? { active: true, provider: searchProviderLabel } : undefined,
         signal: controller.signal,
         onDelta: (accText) => {
           updateAssistantPlaceholder({ content: accText });
@@ -692,13 +668,15 @@ export function ChatWorkspace({
         onRetryNotice: setRetryNotice,
       });
 
+      if (controller.signal.aborted) return;
       if (!result.ok) {
-        if (!controller.signal.aborted) {
-          setChatError(result.error);
-        }
+        setChatError(result.error);
         return;
       }
 
+      if (editTarget && result.text.trim()) {
+        setSuggestion({ ...editTarget, replacement: result.text.trim() });
+      }
       const completedSession: ChatSession = {
         ...baseSession,
         updatedAt: new Date().toISOString(),
@@ -743,16 +721,19 @@ export function ChatWorkspace({
         prev.map((s) => (s.id === baseSession.id ? completedSession : s))
       );
 
-      await saveChatSession(completedSession);
+      await writeSession(completedSession);
     } catch (err) {
       if (!controller.signal.aborted) {
-        setChatError(err instanceof Error ? err.message : 'Streaming fehlgeschlagen.');
+        setChatError(err instanceof Error ? err.message : (isEn ? 'Streaming failed.' : 'Streaming fehlgeschlagen.'));
       }
     } finally {
-      setIsStreaming(false);
-      setStreamingSessionId(null);
-      setSearchingWeb(false);
-      setRetryNotice(null);
+      if (abortRef.current === controller) {
+        abortRef.current = null;
+        setIsStreaming(false);
+        setStreamingSessionId(null);
+        setSearchingWeb(false);
+        setRetryNotice(null);
+      }
     }
   }
 
@@ -761,10 +742,23 @@ export function ChatWorkspace({
     if ((!rawText && pendingAttachments.length === 0) || isStreaming) return;
 
     const now = new Date().toISOString();
+    const hasSelection = selection.text === draftText && selection.end > selection.start;
+    const edit = draftOpen && editSelection && hasSelection;
+    const passage = hasSelection ? draftText.slice(selection.start, selection.end) : '';
+    if (edit && passage.length > 16000) {
+      setChatError(isEn ? 'Select at most 16,000 characters for a revision.' : 'Bitte für eine Überarbeitung höchstens 16.000 Zeichen markieren.');
+      return;
+    }
+    const draftContext = draftOpen && draftText ? [
+      'Current editor draft (reference):', documentExcerpt(draftText, rawText, 10000),
+      ...(passage ? ['Selected passage:', edit ? passage : documentExcerpt(passage, rawText, 5000)] : []),
+      ...(edit ? ['Return just the replacement text for the selected passage. Keep the surrounding text unchanged.'] : []),
+    ].join('\n') : undefined;
     const userMsg: ChatMessage = {
       id: `msg_${crypto.randomUUID().slice(0, 12)}`,
       role: 'user',
       content: rawText,
+      draftContext,
       attachments: pendingAttachments.length > 0 ? [...pendingAttachments] : undefined,
       createdAt: now,
     };
@@ -793,9 +787,9 @@ export function ChatWorkspace({
 
     setInputText('');
     setPendingAttachments([]);
-    await persistSessionState(nextSession);
+    void persistSessionState(nextSession);
     setTimeout(scrollToBottom, 40);
-    await runAssistantTurn(nextSession, assistantMsgId);
+    await runAssistantTurn(nextSession, assistantMsgId, edit ? { original: draftText, start: selection.start, end: selection.end, sessionId: nextSession.id } : undefined);
   }
 
   async function handleRegenerate(assistantMsgIndex: number) {
@@ -832,6 +826,8 @@ export function ChatWorkspace({
             ...m,
             content: '',
             reasoning: undefined,
+            sources: undefined,
+            searchQuery: undefined,
             model: status.model,
             versions: nextVersions,
             activeVersionIndex: nextVersions.length - 1,
@@ -840,11 +836,11 @@ export function ChatWorkspace({
     );
 
     const nextSession: ChatSession = {
-      ...activeSession,
+      ...(assistantMsgIndex < activeSession.messages.length - 1 ? forkChat(activeSession, isEn) : activeSession),
       updatedAt: new Date().toISOString(),
       messages: truncatedMessages,
     };
-    await persistSessionState(nextSession);
+    void persistSessionState(nextSession);
     await runAssistantTurn(nextSession, targetMsg.id);
   }
 
@@ -870,21 +866,25 @@ export function ChatWorkspace({
     };
 
     const nextSession: ChatSession = {
-      ...activeSession,
+      ...forkChat(activeSession, isEn),
       updatedAt: now,
       messages: [...activeSession.messages.slice(0, userMsgIndex), updatedUserMsg, assistantMsg],
     };
 
     setEditingMessageId(null);
     setEditingMessageText('');
-    await persistSessionState(nextSession);
+    void persistSessionState(nextSession);
     await runAssistantTurn(nextSession, assistantMsgId);
   }
 
   function handleSwitchVersion(msgId: string, nextIndex: number) {
+    if (isStreaming) return;
+    const index = activeSession.messages.findIndex(m => m.id === msgId);
+    if (index < 0) return;
     const nextSession: ChatSession = {
-      ...activeSession,
-      messages: activeSession.messages.map((m) => {
+      ...(index < activeSession.messages.length - 1 ? forkChat(activeSession, isEn) : activeSession),
+      updatedAt: new Date().toISOString(),
+      messages: activeSession.messages.slice(0, index + 1).map((m) => {
         if (m.id !== msgId || !m.versions || m.versions.length === 0) return m;
         const clamped = Math.min(m.versions.length - 1, Math.max(0, nextIndex));
         const ver = m.versions[clamped];
@@ -893,7 +893,7 @@ export function ChatWorkspace({
           content: ver.content,
           reasoning: ver.reasoning,
           model: ver.model ?? m.model,
-          sources: ver.sources ?? m.sources,
+          sources: ver.sources,
           activeVersionIndex: clamped,
         };
       }),
@@ -1289,6 +1289,7 @@ export function ChatWorkspace({
           </aside>
         )}
 
+        <div className="flex flex-1 min-h-0 min-w-0 flex-col md:flex-row">
         {/* Main Chat Area */}
         <div className="flex-1 flex flex-col min-w-0 min-h-0">
           {/* Header Strip */}
@@ -1308,6 +1309,12 @@ export function ChatWorkspace({
             </div>
 
             <div className="flex items-center gap-1.5 shrink-0">
+              <button type="button" aria-expanded={draftOpen} onClick={() => {
+                setDraftOpen(!draftOpen);
+                if (!draftOpen) setSidebarOpen(false);
+              }} className="inline-flex items-center gap-1 h-8 px-2 rounded-md border text-xs">
+                <PenLine className="w-3.5 h-3.5" />{isEn ? 'Draft' : 'Entwurf'}
+              </button>
               <button
                 type="button"
                 onClick={() => setOptionsOpen((v) => !v)}
@@ -1477,7 +1484,7 @@ export function ChatWorkspace({
                                 className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-mono rounded-md border border-neutral-200 dark:border-neutral-800 bg-neutral-50 dark:bg-neutral-900 text-neutral-600 dark:text-neutral-300"
                               >
                                 <FileText className="w-3 h-3" />
-                                <span>{att.name}</span>
+                                <span>{att.name} · {att.content.length.toLocaleString(uiLang)} {isEn ? 'characters stored' : 'Zeichen gespeichert'}</span>
                               </span>
                             ))}
                           </div>
@@ -1530,7 +1537,7 @@ export function ChatWorkspace({
                                 setEditingMessageId(msg.id);
                                 setEditingMessageText(msg.content);
                               }}
-                              aria-label={isEn ? 'Edit & resend' : 'Bearbeiten & neu senden'}
+                              aria-label={isEn ? 'Edit in a new branch' : 'In neuem Zweig bearbeiten'}
                               className="p-1 hover:text-neutral-900 dark:hover:text-white cursor-pointer"
                             >
                               <Pencil className="w-3.5 h-3.5" />
@@ -1853,7 +1860,8 @@ export function ChatWorkspace({
                       className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs rounded-md border border-neutral-200 dark:border-neutral-800 bg-neutral-50 dark:bg-neutral-900 text-neutral-700 dark:text-neutral-300"
                     >
                       <FileText className="w-3.5 h-3.5" />
-                      <span className="max-w-[180px] truncate">{att.name}</span>
+                      <span>{att.name} · {att.content.length.toLocaleString(uiLang)} {isEn ? 'characters' : 'Zeichen'}</span>
+                      <span>{isEn ? 'Context: ' : 'Im Kontext: '}{documentRanges(att.content, inputText, Math.floor(12000 / pendingAttachments.length)).map(([a,b]) => (a + 1) + '–' + b).join(', ')}</span>
                       <button
                         type="button"
                         onClick={() =>
@@ -1872,7 +1880,12 @@ export function ChatWorkspace({
               <div className="flex flex-wrap items-center gap-1.5 text-xs">
                 <button
                   type="button"
-                  onClick={() => setInputText((prev) => (prev ? `Prüfe diesen Entwurf streng auf Fakten und belege alle Claims:\n\n${prev}` : 'Prüfe folgenden Text streng auf Fakten:\n\n'))}
+                  onClick={() => {
+                    updateSessionMetadata({ systemPrompt: factCheckPrompt(isEn) });
+                    if (status.search?.configured) setWebSearchEnabled(true);
+                    setInputText(prev => (isEn ? 'Fact-check this draft:' : 'Prüfe diesen Beitrag auf Fakten:') + '\n\n' + prev);
+                    textareaRef.current?.focus();
+                  }}
                   className="px-2 py-0.5 rounded-md border border-neutral-200 dark:border-neutral-800 bg-neutral-50 dark:bg-neutral-900 text-neutral-600 dark:text-neutral-300 hover:border-neutral-900 dark:hover:border-white transition-colors cursor-pointer"
                 >
                   {isEn ? 'Fact-Check Draft' : 'Entwurf prüfen'}
@@ -2009,6 +2022,10 @@ export function ChatWorkspace({
               </div>
             </div>
           </div>
+        </div>
+        {draftOpen && <ChatDraftPanel english={isEn} text={draftText} onChange={onChangeDraft} onSelect={setSelection}
+          hasSelection={selection.text === draftText && selection.end > selection.start} edit={editSelection} onEdit={setEditSelection}
+          suggestion={suggestion?.sessionId === activeSession.id ? suggestion : null} dismiss={() => setSuggestion(null)} />}
         </div>
     </div>
   );

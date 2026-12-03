@@ -1,3 +1,4 @@
+import { DEFAULT_CHAT_PROMPT, SEARCH_PLAN_PROMPT, parseSearchPlan } from './src/lib/chatContext.ts';
 import crypto from 'node:crypto';
 import dns from 'node:dns/promises';
 import fs from 'node:fs';
@@ -1620,14 +1621,20 @@ function sanitizeChatSession(raw: unknown): ChatSession | null {
               id: typeof a.id === 'string' && a.id.trim() ? a.id.slice(0, 80) : crypto.randomUUID(),
               name: String(a.name || 'file.txt').slice(0, 120),
               size: Number(a.size) || 0,
-              content: String(a.content || '').slice(0, 24000),
+              content: String(a.content || '').slice(0, 250000),
             }))
         : undefined;
-      const versions = Array.isArray(m.versions)
-        ? m.versions
-            .filter((v): v is Record<string, unknown> => Boolean(v && typeof v === 'object'))
-            .slice(0, 10)
-            .map((v) => ({
+      const rawVersions = Array.isArray(m.versions)
+        ? m.versions.filter((v): v is Record<string, unknown> => Boolean(v && typeof v === 'object'))
+        : [];
+      const selectedIndex = typeof m.activeVersionIndex === 'number' && Number.isFinite(m.activeVersionIndex)
+        ? Math.max(0, Math.min(rawVersions.length - 1, Math.round(m.activeVersionIndex)))
+        : rawVersions.length - 1;
+      const selectedVersion = rawVersions[selectedIndex];
+      const keptVersions = rawVersions.slice(-10);
+      if (selectedVersion && !keptVersions.includes(selectedVersion)) keptVersions[0] = selectedVersion;
+      const versions = keptVersions.length
+        ? keptVersions.map((v) => ({
               content: typeof v.content === 'string' ? v.content.slice(0, 80000) : '',
               reasoning: typeof v.reasoning === 'string' ? v.reasoning.slice(0, 40000) : undefined,
               model: typeof v.model === 'string' ? v.model.slice(0, 120) : undefined,
@@ -1637,8 +1644,7 @@ function sanitizeChatSession(raw: unknown): ChatSession | null {
                 : undefined,
             }))
         : undefined;
-      const activeVersionIndex =
-        typeof m.activeVersionIndex === 'number' ? Math.max(0, Math.round(m.activeVersionIndex)) : undefined;
+      const activeVersionIndex = selectedVersion ? keptVersions.indexOf(selectedVersion) : undefined;
 
       return {
         id: msgId,
@@ -1649,6 +1655,7 @@ function sanitizeChatSession(raw: unknown): ChatSession | null {
         sources,
         searchQuery,
         attachments,
+        draftContext: typeof m.draftContext === 'string' ? m.draftContext.slice(0, 32000) : undefined,
         versions,
         activeVersionIndex,
         createdAt: msgCreatedAt,
@@ -1882,6 +1889,7 @@ async function startServer() {
   const app = express();
   app.disable('x-powered-by');
   app.set('trust proxy', 1);
+  app.use('/api/chats', express.json({ limit: '12mb' }));
   app.use(express.json({ limit: '1mb' }));
 
   // Lightweight gzip compression for JSON API payloads (excludes SSE streams)
@@ -3177,7 +3185,7 @@ async function startServer() {
     }
 
     const { text, model: requestedModel } = req.body as { text?: string; model?: string };
-    const cleanText = typeof text === 'string' ? text.trim().slice(0, 16000) : '';
+    const cleanText = typeof text === 'string' ? text.trim().slice(0, 24000) : '';
     if (!cleanText) {
       res.status(400).json({ error: 'Text fehlt.' });
       return;
@@ -3188,12 +3196,7 @@ async function startServer() {
         ? requestedModel.trim()
         : auth.model;
 
-    const systemPrompt = [
-      'Du extrahierst für einen Journalisten-Faktencheck maximal 4 präzise Web-Suchanfragen aus dem gegebenen Text.',
-      'Decke die wichtigsten überprüfbaren Einzelaussagen ab (Namen, Ämter/Titel, Daten, Zahlen/Statistiken, Zitate, Ereignisse).',
-      'Jede Suchanfrage soll kurz, schlagwortbasiert (3–8 Wörter) und direkt suchmaschinen-tauglich sein.',
-      'Antworte ausschließlich als gültiges JSON ohne Markdown: {"queries":["...","..."]}.',
-    ].join('\n');
+    const systemPrompt = SEARCH_PLAN_PROMPT;
 
     try {
       const appUrl = process.env.APP_URL || `${req.protocol}://${req.get('host') || 'localhost:3000'}`;
@@ -3218,15 +3221,11 @@ async function startServer() {
       const raw = extractTextFromNonStreamingResponse(protocol, json);
       const cleaned = raw.replace(/^```json\s*/i, '').replace(/```$/i, '').trim();
       const parsed = JSON.parse(cleaned) as { queries?: unknown };
-      const queries = Array.isArray(parsed.queries)
-        ? parsed.queries
-            .filter((q): q is string => typeof q === 'string' && q.trim().length > 2)
-            .map((q) => q.trim().slice(0, 160))
-            .slice(0, 4)
-        : [];
+      const queries = parseSearchPlan(parsed.queries);
+      if (queries === null) res.status(502);
       res.json({ queries });
     } catch {
-      res.json({ queries: [] });
+      res.status(502).json({ queries: null });
     }
   });
 
@@ -3304,16 +3303,7 @@ async function startServer() {
     if (typeof systemPrompt === 'string' && systemPrompt.trim().length > 0) {
       systemParts.push(systemPrompt.trim().slice(0, 4000));
     } else {
-      systemParts.push(
-        [
-          'Du bist ein präzises Recherche-, Faktenprüfungs- und Korrekturwerkzeug für Journalistinnen und Journalisten in üxz Write & Translate. Antworte direkt in der Sprache des Nutzers — knapp, sachlich, ohne Floskeln.',
-          'Wenn ein Artikel, Absatz oder Textentwurf eingefügt wird (insbesondere mit der Frage, ob er so stimmt, oder zur Prüfung):',
-          '1. **Recherche-Hinweise (nur knappe Stichpunkte, kein Gelaber)**:\n- Keine Einleitung, keine Schlussfloskeln, keine Wiederholung ganzer Absätze, keine Belehrungen.\n- Liste ausschließlich überprüfbare Einzelaussagen (Namen, Ämter/Titel, Daten, Zahlen, Zitate, Orte, Fakten) als ultrakurze Stichpunkte auf — maximal 1 knapper Satz pro Punkt.\n- Beginne jeden Punkt direkt mit **Bestätigt**, **Korrektur nötig** oder **Nicht verifizierbar**, nenne nur den Kernpunkt bzw. die Korrektur und zitiere Belege immer einzeln als [1] [2] (keine Sammelbereiche wie [1]–[5]). Behaupte niemals, etwas geprüft zu haben, das nicht in den Quellen steht.\n- Baue optionale Zusatzinfos, fehlenden Kontext oder weiterführende Fakten NIEMALS ungefragt in die korrigierte Fassung ein — sondern schlage sie höchstens hier kurz als eigenen Stichpunkt **Vorschlag** unverbindlich vor.',
-          '2. **Sichtbar abgegrenzte korrigierte Fassung**:\n- Beginne direkt nach den Recherche-Hinweisen mit einer Trennlinie und exakt dieser Überschrift auf einer eigenen Zeile:\n---\n## Korrigierte Fassung\n- Liefere darunter ausschließlich die korrigierte Fassung des ursprünglich eingefügten Textes — im exakten Duktus, Ton, Rhythmus, Satzbau und Umfang des Autors.\n- Korrigiere darin ausschließlich Rechtschreibung, Grammatik, Zeichensetzung, offensichtliche sprachliche Patzer sowie nachweislich falsche Fakten — ohne den Text in generischen KI-Stil umzuschreiben.\n- Erweitere den Text NIEMALS ungefragt um zusätzliche Hintergrundinfos, Erklärungen, Einordnungen, Details oder „Klugscheißerei“, die der Autor nicht geschrieben und nicht erfragt hat.\n- Setze im Text der korrigierten Fassung KEINE Quellennummern wie [1] und keine Kommentare davor oder danach, damit der Text direkt publikationsfertig übernommen werden kann.',
-          'Falls der Nutzer nur eine allgemeine Recherchefrage ohne Textentwurf stellt, antworte kurz und direkt mit einzelnen Quellenverweisen [1] [2].',
-          'Wenn der Nutzer in Folgeanweisungen (wie „weiter so“, „korrigierte Fassung“, „schreib das um“, „mach weiter“) auf den vorherigen Text oder Artikel im Chat-Verlauf Bezug nimmt, greife IMMER auf diesen Text aus dem bisherigen Chatverlauf zurück und liefere die angeforderte korrigierte Fassung bzw. Fortsetzung präzise unter Verwendung der Trennlinie --- und ## Korrigierte Fassung.',
-        ].join('\n\n')
-      );
+      systemParts.push(DEFAULT_CHAT_PROMPT);
     }
     if (applyPreferences) {
       const activePreferences = bodyPreferences ? sanitizePreferences(bodyPreferences) : readPreferences(sid);

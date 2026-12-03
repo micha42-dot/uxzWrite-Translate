@@ -325,6 +325,7 @@ export interface ChatMessage {
   sources?: ChatSearchSource[];
   searchQuery?: string;
   attachments?: ChatAttachment[];
+  draftContext?: string;
   versions?: ChatReplyVersion[];
   activeVersionIndex?: number;
   model?: string;

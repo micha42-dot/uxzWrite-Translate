@@ -547,6 +547,12 @@ export default function App() {
         <Suspense fallback={null}>
           <div className={activeTab === 'chat' ? 'flex-1 flex min-h-0 w-full' : 'hidden'}>
             <ChatWorkspace
+              draftText={sourceText}
+              onChangeDraft={(text) => {
+                setSourceText(text);
+                setRefinedText('');
+                setChanges([]);
+              }}
               status={status}
               preferences={preferences}
               onOpenSettings={openDrawer}
