@@ -1,4 +1,5 @@
 import type { ChatMessage, ChatSearchSource, ChatSession } from '../types';
+import { correctionRequest, documentHistory } from './fullCorrection.ts';
 
 export const DEFAULT_CHAT_PROMPT = [
   'Follow the current request and answer in the user’s language.',
@@ -89,6 +90,19 @@ export function sourceNotes(sources: ChatSearchSource[]): string {
   return sources.map((s, i) => `[${i + 1}] ${s.title} (${s.url})\n${s.snippet}`).join('\n');
 }
 
+function documentContext(history: ChatMessage[], latest: ChatMessage, budget: number): string {
+  if (latest.attachments?.length || correctionRequest(latest.content)?.pasted) return '';
+  const { current, revisions, findings, findingSources } = documentHistory(history);
+  if (!revisions.length || !current) return '';
+  const query = latest.content;
+  const parts = ['Latest complete chat revision (reference):', documentExcerpt(current, query, budget)];
+  if (findings) {
+    parts.push('Earlier findings, including unresolved claims (reference):', documentExcerpt(findings, query, budget));
+    if (findingSources.length) parts.push(documentExcerpt(sourceNotes(findingSources), query, budget));
+  }
+  return parts.join('\n');
+}
+
 export function chatTurnContent(message: ChatMessage, query: string, attachmentBudget = 12000): string {
   if (message.role === 'assistant') {
     const version = message.versions?.[message.activeVersionIndex ?? message.versions.length - 1];
@@ -113,7 +127,9 @@ export function researchContext(history: ChatMessage[], latest: ChatMessage): st
     const body = chatTurnContent(m, latest.content, 900);
     return m.role + ': ' + documentExcerpt(body, latest.content, 1900);
   });
-  if (anchor && !recent.includes(anchor)) notes.unshift('Earlier document: ' + documentExcerpt(chatTurnContent(anchor, latest.content, 1500), latest.content, 1600));
+  const working = documentContext(history, latest, 1200);
+  if (working) notes.push(working);
+  else if (anchor && !recent.includes(anchor)) notes.unshift('Earlier document: ' + documentExcerpt(chatTurnContent(anchor, latest.content, 1500), latest.content, 1600));
   if (latest.attachments?.length || latest.draftContext) {
     notes.push('Current material: ' + documentExcerpt(chatTurnContent({ ...latest, content: '' }, latest.content, 1600), latest.content, 2000));
   }
@@ -123,7 +139,8 @@ export function researchContext(history: ChatMessage[], latest: ChatMessage): st
 export function modelHistory(history: ChatMessage[], latest: ChatMessage, evidence: string) {
   const current = chatTurnContent(latest, latest.content);
   const turns = [{ role: latest.role, content: [documentExcerpt(current, latest.content, 48000), evidence].filter(Boolean).join('\n\n') }];
-  let remaining = 76000 - turns[0].content.length;
+  const working = documentContext(history, latest, 3500);
+  let remaining = 76000 - turns[0].content.length - working.length;
   const anchor = [...history].reverse().find(m => m.role === 'user' && (m.content.length > 200 || m.attachments?.length || m.draftContext));
   const kept = new Set<ChatMessage>();
   for (const msg of history.slice(-58).reverse()) {
@@ -134,7 +151,9 @@ export function modelHistory(history: ChatMessage[], latest: ChatMessage, eviden
     remaining -= content.length;
     kept.add(msg);
   }
-  if (anchor && !kept.has(anchor)) {
+  if (working) {
+    turns.unshift({ role: 'user', content: working });
+  } else if (anchor && !kept.has(anchor)) {
     turns.unshift({ role: anchor.role, content: documentExcerpt(chatTurnContent(anchor, latest.content), latest.content, 1800) });
   }
   return turns;

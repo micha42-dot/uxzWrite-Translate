@@ -1,5 +1,6 @@
 import { CHAT_PAGE_SIZE, compareChats, type ChatCursor } from '../lib/chatPages';
-import { correctDocument, correctionInput, correctionRequest, SECTION_PROMPT } from '../lib/fullCorrection';
+import { correctDocument, correctionInput, correctionRequest, isFactCheck, SECTION_PROMPT } from '../lib/fullCorrection';
+import { checkFacts } from '../lib/factCheck';
 import { splitCorrectedDraftSection } from '../lib/correctedDraft';
 import { documentExcerpt, documentRanges, factCheckPrompt, forkChat, isBareFollowUp, modelHistory, researchContext, sourceNotes } from '../lib/chatContext';
 import { ChatDraftPanel, type DraftSuggestion } from './ChatDraftPanel';
@@ -96,7 +97,7 @@ interface SpeechRecognitionInstance {
   continuous: boolean;
   start: () => void;
   stop: () => void;
-  onresult: ((e: { results: ArrayLike<{ 0: { transcript: string }; isFinal: boolean }> }) => void) | null;
+  onresult: ((e: { resultIndex: number; results: ArrayLike<{ 0: { transcript: string }; isFinal: boolean }> }) => void) | null;
   onerror: ((e: { error?: string }) => void) | null;
   onend: (() => void) | null;
 }
@@ -180,6 +181,8 @@ export function ChatWorkspace({
 
   const [sessions, renderSessions] = useState<ChatSession[]>([]);
   const sessionList = useRef<ChatSession[]>([]);
+  const unsentChats = useRef(new Set<string>());
+  const startedComposing = useRef(false);
   const setSessions = useCallback((update: ChatSession[] | ((list: ChatSession[]) => ChatSession[])) => {
     sessionList.current = typeof update === 'function' ? update(sessionList.current) : update;
     renderSessions(sessionList.current);
@@ -224,8 +227,8 @@ export function ChatWorkspace({
     prevSearchConfiguredRef.current = isNowConfigured;
   }, [searchReady]);
 
-  const [inputText, setInputText] = useState('');
-  const [pendingAttachments, setPendingAttachments] = useState<ChatAttachment[]>([]);
+  type Composer = { text: string; files: ChatAttachment[]; reading: number };
+  const [composers, setComposers] = useState<Record<string, Composer>>({});
   const [dragOver, setDragOver] = useState(false);
 
   const [isStreaming, setIsStreaming] = useState(false);
@@ -258,7 +261,43 @@ export function ChatWorkspace({
     return sessions.find((s) => s.id === activeSessionId) ?? draftSession;
   }, [sessions, activeSessionId, draftSession]);
 
+  const key = activeSession.id;
+  const empty: Composer = { text: '', files: [], reading: 0 };
+  const { text: inputText, files: pendingAttachments, reading } = composers[key] ?? empty;
+  // Each callback closes over its originating session, even during asynchronous reads.
+  function changeComposer(update: (value: Composer) => Composer, requireExisting = false) {
+    startedComposing.current = true;
+    setComposers(all => {
+      if (requireExisting && !all[key]) return all;
+      return { ...all, [key]: update(all[key] ?? empty) };
+    });
+  }
+  function setInputText(value: string | ((text: string) => string)) {
+    changeComposer(c => ({ ...c, text: typeof value === 'string' ? value : value(c.text) }));
+  }
+  function clearComposer(id: string) {
+    setComposers(all => {
+      const next = { ...all };
+      delete next[id];
+      return next;
+    });
+  }
+  function keepUnsentChat() {
+    if (activeSessionId || (!inputText && !pendingAttachments.length && !reading)) return;
+    const title = (isEn ? 'Draft · ' : 'Entwurf · ') + (inputText.trim() || pendingAttachments[0]?.name || draftSession.title).slice(0, 48);
+    unsentChats.current.add(key);
+    setSessions(list => [{ ...draftSession, title }, ...list.filter(s => s.id !== key)]);
+    setDraftSession(createEmptySession(isEn ? 'New Chat' : 'Neuer Chat'));
+  }
+  function stopDictation() {
+    const rec = recognitionRef.current;
+    recognitionRef.current = null;
+    rec?.stop();
+    setIsDictating(false);
+  }
+
   useEffect(() => {
+    stopDictation();
     setDraftOpen(false);
     setEditSelection(false);
     setSelection({ start: 0, end: 0, text: '' });
@@ -310,7 +349,7 @@ export function ChatWorkspace({
         setOlderCursor(loaded.length === CHAT_PAGE_SIZE ? loaded.at(-1)! : null);
         const hadSessions = sessionList.current.length > 0;
         setSessions(list => [...list, ...loaded.filter(row => !list.some(s => s.id === row.id))].sort(compareChats));
-        if (!hadSessions && loaded.length > 0) {
+        if (!hadSessions && !startedComposing.current && loaded.length > 0) {
           setActiveSessionId(loaded[0].id);
         }
       })
@@ -424,6 +463,8 @@ export function ChatWorkspace({
       return [nextSession, ...others].sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt));
     });
     setActiveSessionId(nextSession.id);
+    if (unsentChats.current.has(nextSession.id) && !nextSession.messages.length) return Promise.resolve();
+    unsentChats.current.delete(nextSession.id);
     return writeSession(nextSession);
   }, [writeSession]);
 
@@ -441,9 +482,11 @@ export function ChatWorkspace({
   }
 
   function handleNewChat() {
+    startedComposing.current = true;
     if (isStreaming) {
       abortRef.current?.abort();
     }
+    keepUnsentChat();
     const fresh = createEmptySession(isEn ? 'New Chat' : 'Neuer Chat');
     fresh.systemPrompt = activeSession.systemPrompt;
     fresh.temperature = activeSession.temperature;
@@ -451,7 +494,6 @@ export function ChatWorkspace({
     setActiveSessionId('');
     setChatError(null);
     setEditingMessageId(null);
-    setPendingAttachments([]);
     if (typeof window !== 'undefined' && window.innerWidth < 768) {
       setSidebarOpen(false);
     }
@@ -477,18 +519,15 @@ export function ChatWorkspace({
     }
     setConfirmDeleteId((curr) => (curr === id ? null : curr));
     await pendingWrite.current;
-    try { await deleteChatSession(id); } catch (error) { setChatError(String(error)); return; }
+    if (!unsentChats.current.delete(id)) {
+      try { await deleteChatSession(id); } catch (error) { setChatError(String(error)); return; }
+    }
+    clearComposer(id);
     historyRevision.current++;
     const updated = sessionList.current.filter(s => s.id !== id);
     setSessions(updated);
-    if (activeSessionId === id) {
-      if (updated.length > 0) {
-        setActiveSessionId(updated[0].id);
-      } else {
-        setActiveSessionId('');
-        setDraftSession(createEmptySession(isEn ? 'New Chat' : 'Neuer Chat'));
-      }
-    }
+    setActiveSessionId(current => current === id ? updated[0]?.id ?? '' : current);
+    setDraftSession(current => current.id === id ? createEmptySession(isEn ? 'New Chat' : 'Neuer Chat') : current);
   }
 
   async function handleClearAllChats() {
@@ -498,6 +537,8 @@ export function ChatWorkspace({
     historyRevision.current++;
     setOlderCursor(null);
     setSessions([]);
+    setComposers({});
+    unsentChats.current.clear();
     setActiveSessionId('');
     setDraftSession(createEmptySession(isEn ? 'New Chat' : 'Neuer Chat'));
     setConfirmDeleteId(null);
@@ -505,6 +546,7 @@ export function ChatWorkspace({
   }
 
   async function handleFilesAdded(files: FileList | File[]) {
+    changeComposer(c => ({ ...c, reading: c.reading + 1 }));
     const nextList: ChatAttachment[] = [];
     for (const file of Array.from(files).slice(0, 5 - pendingAttachments.length)) {
       const ext = file.name.includes('.') ? '.' + file.name.split('.').pop()!.toLowerCase() : '';
@@ -536,9 +578,7 @@ export function ChatWorkspace({
         // ignore unreadable file
       }
     }
-    if (nextList.length > 0) {
-      setPendingAttachments((prev) => [...prev, ...nextList].slice(0, 5));
-    }
+    changeComposer(c => ({ ...c, reading: c.reading - 1, files: [...c.files, ...nextList].slice(0, 5) }), true);
   }
 
   async function runAssistantTurn(baseSession: ChatSession, targetAssistantMsgId: string, editTarget?: Omit<DraftSuggestion, 'replacement'>) {
@@ -578,8 +618,12 @@ export function ChatWorkspace({
       return;
     }
     const previousTurns = baseSession.messages.slice(0, actualUserIdx);
+    const presetCheck = baseSession.systemPrompt === factCheckPrompt(isEn)
+      && !correctionRequest(latestUserMsg.content)
+      && (latestUserMsg.attachments?.length || latestUserMsg.content.length > 300 && latestUserMsg.content.includes('\n'));
     const full = !editTarget && !latestUserMsg.draftContext?.includes('Return just the replacement text for the selected passage.')
-      ? correctionInput(latestUserMsg, previousTurns) : null;
+      ? correctionInput(presetCheck ? { ...latestUserMsg, content: 'Fact-check this draft:\n' + latestUserMsg.content } : latestUserMsg, previousTurns)
+      : null;
 
     function updateReply(patch: Partial<ChatReplyVersion>, persist = false) {
       const current = sessionList.current.find(s => s.id === baseSession.id);
@@ -600,7 +644,8 @@ export function ChatWorkspace({
     const saveInterrupted = () => { void updateReply({ interrupted: true }, true); };
     controller.signal.addEventListener('abort', saveInterrupted, { once: true });
     try {
-      const needsResearch = !full || /(?:fakt|recherch|beleg|verifi|fact.check|research|sources)/i.test(full.instruction);
+      const factCheck = full && isFactCheck(full.instruction);
+      const needsResearch = !full || (!factCheck && /(?:recherch|beleg|verifi|research|sources)/i.test(full.instruction));
       if (webSearchActive && needsResearch && !editTarget && latestUserMsg.content.trim()) {
         setSearchingWeb(true);
         const queries = await planChatSearch({
@@ -637,27 +682,60 @@ export function ChatWorkspace({
         liveSources = getEffectiveAssistantState(previousReply).sources;
       }
       const evidence = liveSources?.length
-        ? (searchQueryUsed ? 'New search results:' : 'Evidence from the previous answer. No fresh search:') + '\n' + sourceNotes(liveSources)
+        ? (searchQueryUsed ? 'New search results:' : 'Evidence from the previous answer. No fresh search:') + '\n' + documentExcerpt(sourceNotes(liveSources), latestUserMsg.content, 9000)
         : searchFailed ? 'The search failed. Explain which claims remain unresolved using the evidence already in the conversation.'
         : searchQueryUsed ? 'This search returned no sources.' : '';
 
       if (full) {
-        const previousFindings = previousTurns.length ? researchContext(previousTurns, { ...latestUserMsg, attachments: undefined, draftContext: undefined }) : '';
-        const correctedText = await correctDocument(full.text, controller.signal, async sections => {
+        const request = async (systemPrompt: string, data: object) => {
           const result = await streamChatRequest({
             sectionBatch: true,
-            messages: [{ role: 'user', content: JSON.stringify({ instruction: full.instruction, previousFindings, evidence, sections }) }],
-            systemPrompt: SECTION_PROMPT,
-            applyPreferences, preferences, model: status.model, temperature: 0,
+            messages: [{ role: 'user', content: JSON.stringify(data) }],
+            systemPrompt,
+            applyPreferences: systemPrompt === SECTION_PROMPT && applyPreferences, preferences, model: status.model, temperature: 0,
             signal: controller.signal, onDelta: () => {}, onRetryNotice: setRetryNotice,
           });
           if (!result.ok) throw new Error(result.error);
           return result.text;
-        }, (done, total) => setCorrectionProgress(isEn ? 'Proofreading · ' + done + '/' + total : 'Vollkorrektur · ' + done + '/' + total),
-        isEn ? 'The model did not return every section. Please retry.' : 'Das Modell hat nicht alle Abschnitte zurückgegeben. Bitte erneut versuchen.');
+        };
+        const notes: string[] = [];
+        let text = full.text;
+        let protectedTerms: string[] | undefined;
+        if (factCheck) {
+          const checked = await checkFacts(text, {
+            english: isEn, signal: controller.signal, request,
+            search: webSearchActive ? async query => {
+              const results = await searchWithProviders([query], searchProviders, controller.signal, executeWebSearch);
+              if (!results.successes.length) throw new Error('Search failed');
+              return results.sources;
+            } : undefined,
+            update: state => {
+              setCorrectionProgress(state.progress);
+              liveSources = state.sources;
+              updateReply({ content: state.notes });
+            },
+          });
+          notes.push(checked.notes);
+          text = checked.text;
+          protectedTerms = checked.protectedTerms;
+        }
+        const previousFindings = !factCheck && previousTurns.length && !latestUserMsg.attachments?.length && !correctionRequest(latestUserMsg.content)?.pasted
+          ? researchContext(previousTurns, { ...latestUserMsg, draftContext: undefined }) : '';
+        const skipped: string[] = [];
+        const issues: Record<string, string> = isEn
+          ? { structure: 'structure', name: 'name', numbers: 'figures', quotation: 'quotation', length: 'shortened', fact: 'fact' }
+          : { structure: 'Struktur', name: 'Name', numbers: 'Zahlen', quotation: 'Zitat', length: 'Kürzung', fact: 'Fakt' };
+        const correctedText = await correctDocument(text, controller.signal, sections => request(SECTION_PROMPT, {
+          instruction: factCheck ? 'Factual edits are complete. Only fix grammar, spelling and punctuation. Preserve every fact.' : full.instruction,
+          previousFindings, evidence, sections,
+        }), (done, total) => setCorrectionProgress(isEn ? 'Proofreading · ' + done + '/' + total : 'Vollkorrektur · ' + done + '/' + total),
+        isEn ? 'Incomplete correction.' : 'Unvollständige Korrektur.',
+        (id, issue) => skipped.push('#' + id + ' (' + issues[issue] + ')'), protectedTerms);
+        if (skipped.length) notes.push((isEn ? '**Review manually** · Proofreading skipped for ' : '**Bitte prüfen** · Sprachkorrektur übersprungen für ') + skipped.join(', '));
         controller.signal.throwIfAborted();
         controller.signal.removeEventListener('abort', saveInterrupted);
-        await updateReply({ content: (isEn ? '## Corrected Draft' : '## Korrigierte Fassung') + '\n' + correctedText }, true);
+        const heading = isEn ? '## Corrected Draft' : '## Korrigierte Fassung';
+        await updateReply({ content: [...notes, heading + '\n' + correctedText].join('\n\n') }, true);
         return;
       }
       if (liveSources) updateReply({});
@@ -713,7 +791,7 @@ export function ChatWorkspace({
 
   async function handleSendMessage(overrideText?: string) {
     const rawText = (overrideText ?? inputText).trim();
-    if ((!rawText && pendingAttachments.length === 0) || isStreaming) return;
+    if ((!rawText && pendingAttachments.length === 0) || isStreaming || reading) return;
 
     const now = new Date().toISOString();
     const hasSelection = selection.text === draftText && selection.end > selection.start;
@@ -760,8 +838,8 @@ export function ChatWorkspace({
       messages: [...activeSession.messages, userMsg, assistantMsg],
     };
 
-    setInputText('');
-    setPendingAttachments([]);
+    stopDictation();
+    clearComposer(key);
     void persistSessionState(nextSession);
     setTimeout(scrollToBottom, 40);
     await runAssistantTurn(nextSession, assistantMsgId, edit ? { original: draftText, start: selection.start, end: selection.end, sessionId: nextSession.id } : undefined);
@@ -917,8 +995,7 @@ export function ChatWorkspace({
     const Ctor = getSpeechRecognitionCtor();
     if (!Ctor) return;
     if (isDictating) {
-      recognitionRef.current?.stop();
-      setIsDictating(false);
+      stopDictation();
       return;
     }
     const rec = new Ctor();
@@ -926,8 +1003,9 @@ export function ChatWorkspace({
     rec.interimResults = false;
     rec.continuous = true;
     rec.onresult = (e) => {
+      if (recognitionRef.current !== rec) return;
       let appended = '';
-      for (let i = 0; i < e.results.length; i++) {
+      for (let i = e.resultIndex ?? 0; i < e.results.length; i++) {
         if (e.results[i].isFinal) {
           appended += e.results[i][0].transcript + ' ';
         }
@@ -936,8 +1014,11 @@ export function ChatWorkspace({
         setInputText((prev) => (prev ? `${prev.trimEnd()} ${appended.trim()}` : appended.trim()));
       }
     };
-    rec.onerror = () => setIsDictating(false);
-    rec.onend = () => setIsDictating(false);
+    rec.onerror = rec.onend = () => {
+      if (recognitionRef.current !== rec) return;
+      recognitionRef.current = null;
+      setIsDictating(false);
+    };
     recognitionRef.current = rec;
     setIsDictating(true);
     rec.start();
@@ -1040,6 +1121,10 @@ export function ChatWorkspace({
   );
 
   const shortModelName = status.model.split('/').pop() || status.model;
+  const draftRequest = !editSelection && correctionRequest(inputText);
+  const factPreset = activeSession.systemPrompt === factCheckPrompt(isEn);
+  const checkingFacts = draftRequest ? isFactCheck(draftRequest.instruction)
+    : factPreset && !editSelection && (pendingAttachments.length > 0 || inputText.length > 300 && inputText.includes('\n'));
 
   return (
     <div
@@ -1162,6 +1247,7 @@ export function ChatWorkspace({
                         <button
                           type="button"
                           onClick={() => {
+                            keepUnsentChat();
                             setActiveSessionId(sess.id);
                             setConfirmDeleteId(null);
                             setChatError(null);
@@ -1603,6 +1689,7 @@ export function ChatWorkspace({
                                     <div className="text-xs font-medium text-neutral-900 dark:text-neutral-100 truncate">
                                       {src.title}
                                     </div>
+                                    {src.snippet && <div className="text-xs text-neutral-600 dark:text-neutral-400 break-words">{src.snippet}</div>}
                                   </a>
                                 );
                               })}
@@ -1826,6 +1913,7 @@ export function ChatWorkspace({
                 </div>
               )}
 
+              {reading > 0 && <span role="status">{isEn ? 'Reading attachments…' : 'Anhänge werden gelesen…'}</span>}
               {pendingAttachments.length > 0 && (
                 <div className="flex flex-wrap items-center gap-1.5">
                   {pendingAttachments.map((att, idx) => (
@@ -1835,11 +1923,12 @@ export function ChatWorkspace({
                     >
                       <FileText className="w-3.5 h-3.5" />
                       <span>{att.name} · {att.content.length.toLocaleString(uiLang)} {isEn ? 'characters' : 'Zeichen'}</span>
-                      <span>{isEn ? 'Context: ' : 'Im Kontext: '}{documentRanges(att.content, inputText, Math.floor(12000 / pendingAttachments.length)).map(([a,b]) => (a + 1) + '–' + b).join(', ')}</span>
+                      <span>{draftRequest || checkingFacts ? (isEn ? 'Full text' : 'Volltext') :
+                        (isEn ? 'Context: ' : 'Im Kontext: ') + documentRanges(att.content, inputText, Math.floor(12000 / pendingAttachments.length)).map(([a,b]) => (a + 1) + '–' + b).join(', ')}</span>
                       <button
                         type="button"
                         onClick={() =>
-                          setPendingAttachments((prev) => prev.filter((_, i) => i !== idx))
+                          changeComposer(c => ({ ...c, files: c.files.filter(file => file.id !== att.id) }))
                         }
                         aria-label={isEn ? 'Remove attachment' : 'Anhang entfernen'}
                         className="text-neutral-400 hover:text-rose-600 cursor-pointer"
@@ -1859,7 +1948,6 @@ export function ChatWorkspace({
                 <button
                   type="button"
                   onClick={() => {
-                    updateSessionMetadata({ systemPrompt: factCheckPrompt(isEn) });
                     if (searchReady) setWebSearchEnabled(true);
                     setInputText(prev => (isEn ? 'Fact-check this draft:' : 'Prüfe diesen Beitrag auf Fakten:') + '\n\n' + prev);
                     textareaRef.current?.focus();
@@ -1884,6 +1972,13 @@ export function ChatWorkspace({
                 </button>
               </div>
 
+              {checkingFacts && (
+                <p className="text-xs text-neutral-600 dark:text-neutral-400">
+                  {webSearchEnabled && searchReady
+                    ? (isEn ? 'Individual checks can use multiple paid searches and model requests.' : 'Die Einzelprüfung kann mehrere kostenpflichtige Such- und Modellanfragen auslösen.')
+                    : (isEn ? 'Web search is off. Claims will remain open.' : 'Die Websuche ist aus. Aussagen bleiben offen.')}
+                </p>
+              )}
               <div className="rounded-xl border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-[#080B10] focus-within:border-neutral-950 dark:focus-within:border-neutral-200 transition-colors p-2.5 space-y-2">
                 <textarea
                   ref={textareaRef}
@@ -1988,7 +2083,7 @@ export function ChatWorkspace({
                     ) : (
                       <button
                         type="button"
-                        disabled={!inputText.trim() && pendingAttachments.length === 0}
+                        disabled={reading > 0 || (!inputText.trim() && pendingAttachments.length === 0)}
                         onClick={() => void handleSendMessage()}
                         aria-label={isEn ? 'Send message' : 'Senden'}
                         className="h-8 w-8 rounded-full bg-neutral-950 dark:bg-white text-white dark:text-neutral-950 inline-flex items-center justify-center disabled:opacity-35 disabled:cursor-not-allowed cursor-pointer transition-opacity"

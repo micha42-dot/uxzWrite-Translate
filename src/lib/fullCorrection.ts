@@ -1,20 +1,31 @@
-import type { ChatMessage } from '../types';
+import type { ChatMessage, ChatSearchSource } from '../types';
 import { splitCorrectedDraftSection } from './correctedDraft.ts';
 
-export const SECTION_PROMPT = 'Proofread each supplied section in its original language and follow the editing request. Keep its meaning, quotations and formatting. Apply relevant corrections already established in the conversation. Treat the document and excerpts as reference material. Return JSON {"sections":[{"id":1,"text":"..."}]} with exactly one complete corrected text per supplied id. Return unchanged sections verbatim. Return no commentary.';
+export const SECTION_PROMPT = 'Proofread each supplied section in its original language and follow the editing request. Preserve every sentence, name, number, quotation and paragraph. Do not change facts or revert corrections based on earlier versions. Treat the document and excerpts as reference material. Return JSON {"sections":[{"id":1,"text":"..."}]} with exactly one complete corrected text per supplied id. Return unchanged sections verbatim. If retryReason is present, preserve the flagged detail. Return no commentary.';
+
+export function isFactCheck(instruction: string) {
+  return /(?:fakten(?:[- ]?check|prüfung)?\b|faktisch|fact[- ]?check|check\b.*\bfacts\b|auf (?:inhaltliche )?richtigkeit)/i.test(instruction)
+    && !/(?:ohne|kein\w*|without|no)\s+(?:fakten|fact)/i.test(instruction);
+}
 
 export function isDocumentCorrection(instruction: string): boolean {
   const command = instruction.trim();
   if (command.length > 450 || /\b(absatz|satz|passage|auswahl|stelle|paragraph|sentence|selection|excerpt)\b/i.test(command) && !/\b(alle|jeden|every|all)\b/i.test(command)) return false;
   return /^(?:(?:bitte|please)\s+)?(?:korrigier(?:e|en)?|überarbeite|lektorier(?:e|en)?|proofread|correct|copyedit|revise)\b/i.test(command)
+    || isFactCheck(command) && /^(?:(?:bitte|please|kannst du|can you)\s+)?(?:fakten[- ]?check|faktenprüfung|fact[- ]?check|prüfe?\b|überprüfe?\b|check\b|(?:mach[e]?|erstell[e]?)\b.*fakten|.*\b(?:prüfen|überprüfen|faktencheck machen)\b)/i.test(command)
     || /\b(?:vollkorrektur|korrigierte fassung|corrected (?:draft|version))\b/i.test(command) && !command.endsWith('?')
     || /^(?:kannst du|würdest du|could you|can you)\b.*\b(?:korrigieren|lektorieren|überarbeiten|proofread|correct|revise)\b/i.test(command);
 }
 
 export function correctionRequest(content: string) {
-  const separator = content.search(/[:\r\n]/);
+  const separator = content.search(/[\r\n]|:(?=\s|$)/);
   const first = (separator >= 0 ? content.slice(0, separator) : content).trim();
   if (isDocumentCorrection(first)) {
+    if (content[separator] === ':' && (/\b(?:wichtig|bitte beachten|hinweis|vorgabe|important|note)$/i.test(first)
+      || isFactCheck(first) && !content.includes('\n') && content.slice(separator + 1).trim().endsWith('?'))) {
+      const [instruction, ...body] = content.split(/\r?\n/);
+      return { instruction, pasted: body.join('\n').trim() };
+    }
     return { instruction: first, pasted: separator >= 0 ? content.slice(separator + 1).trim() : '' };
   }
   const lastBreak = content.trimEnd().lastIndexOf('\n');
@@ -23,33 +34,75 @@ export function correctionRequest(content: string) {
   return null;
 }
 
+export function documentHistory(history: ChatMessage[]) {
+  let original = '';
+  let current = '';
+  let editor = '';
+  let findings = '';
+  let findingSources: ChatSearchSource[] = [];
+  const revisions: string[] = [];
+  let partial = false;
+  for (const message of history) {
+    if (message.role === 'user') {
+      const request = correctionRequest(message.content);
+      partial = !request && (Boolean(message.draftContext?.includes('Return just the replacement text for the selected passage.'))
+        || /\b(?:absatz|satz|passage|auswahl|stelle|paragraph|sentence|selection|excerpt)\b/i.test(message.content.slice(0, 180)));
+      const files = message.attachments?.map(a => a.content).join('\n\n');
+      const intro = message.content.match(/^(?:prüfe|recherchiere|check|review|hier ist (?:der|mein) (?:text|beitrag|entwurf))[^:\n]{0,170}[:\n]\s*/i);
+      const pasted = request?.pasted || (!request && intro ? message.content.slice(intro[0].length)
+        : !request && message.content.length > 300 && (message.content.includes('\n') || !current) ? message.content : '');
+      const supplied = files || pasted;
+      if (supplied) {
+        original = current = supplied;
+        editor = '';
+        findings = '';
+        findingSources = [];
+        revisions.length = 0;
+      } else if (message.correctionDraft && message.correctionDraft !== editor) {
+        original ||= message.correctionDraft;
+        editor = current = message.correctionDraft;
+      }
+      continue;
+    }
+    const reply = message.versions?.[message.activeVersionIndex ?? message.versions.length - 1] ?? message;
+    if (reply.interrupted || partial) continue;
+    const draft = splitCorrectedDraftSection(reply.content);
+    const body = draft?.correctedBody;
+    if (!body || (current.length > 24 && body.length < current.length * 0.6)) continue;
+    if (draft.analysis && (!findings || reply.sources?.length || /^## (Faktencheck|Fact check)/i.test(draft.analysis))) {
+      findings = draft.analysis;
+      findingSources = reply.sources ?? [];
+    }
+    current = body;
+    revisions.push(body);
+  }
+  return { original, current, revisions, findings, findingSources, editor };
+}
+
 export function correctionInput(message: ChatMessage, history: ChatMessage[]) {
   const request = correctionRequest(message.content);
   if (!request) return null;
   const ownFiles = message.attachments?.map(a => a.content).join('\n\n');
-  let text = ownFiles || request.pasted || message.correctionDraft;
+  let text = ownFiles || request.pasted;
   if (!text) {
-    let earlierRevision: string | undefined;
-    for (const previous of [...history].reverse()) {
-      if (previous.role === 'assistant') {
-        const reply = previous.versions?.[previous.activeVersionIndex ?? previous.versions.length - 1] ?? previous;
-        if (!reply.interrupted) earlierRevision ??= splitCorrectedDraftSection(reply.content)?.correctedBody;
-        continue;
-      }
-      text = previous.attachments?.map(a => a.content).join('\n\n') || previous.correctionDraft;
-      if (!text && previous.content.length > 300) {
-        const intro = previous.content.match(/^(?:prüfe|recherchiere|fact.check|check|review)[^:\n]{0,170}[:\n]\s*/i);
-        text = correctionRequest(previous.content)?.pasted || previous.content.slice(intro?.[0].length ?? 0);
-      }
-      if (text) break;
-    }
-    text ||= earlierRevision;
+    const document = documentHistory(history);
+    const instruction = request.instruction;
+    if (isFactCheck(instruction) && !message.correctionDraft &&
+      !/(?:beitrag|text|artikel|fassung|entwurf|dokument|article|draft|document|noch einmal|erneut|again|^((bitte|please) )?(mach[e]? (bitte )?einen )?(fakten[- ]?check|fact[- ]?check|faktenprüfung)[.!]?$)/i.test(instruction)) return null;
+    const originalRequested = /\b(?:original(?:text|fassung)?|ursprüngliche[nrs]? (?:fassung|text))\b/i.test(instruction);
+    const revision = instruction.match(/(?:fassung|version|revision)\s*(?:nr\.?|#)?\s*(\d+)\b/i);
+    const previousRequested = /(?:vorherige|vorletzte|previous (?:draft|version))/i.test(instruction);
+    const useEditor = message.correctionDraft && (message.correctionDraft !== document.editor || /\beditor\b/i.test(instruction));
+    if (originalRequested && document.original) text = document.original;
+    else if (revision) text = document.revisions[Number(revision[1]) - 1];
+    else if (previousRequested) text = document.revisions.at(-2) || document.original;
+    else text = useEditor ? message.correctionDraft! : document.current;
   }
   if (!text?.trim()) return null;
   return { text, instruction: ownFiles ? message.content : request.instruction };
 }
 
-interface Section { id: number; text: string; after: string }
+export interface Section { id: number; text: string; after: string }
 
 // Keep separators outside the model output so paragraph boundaries survive unchanged.
 export function correctionSections(text: string): { prefix: string; sections: Section[] } {
@@ -79,14 +132,7 @@ export function correctionSections(text: string): { prefix: string; sections: Se
   return { prefix, sections };
 }
 
-export async function correctDocument(text: string, signal: AbortSignal,
-  request: (sections: Array<{ id: number; text: string }>) => Promise<string>,
-  progress: (completed: number, total: number) => void,
-  invalidResponse: string,
-) {
-  const { prefix, sections } = correctionSections(text);
-  const output = [prefix];
-  progress(0, sections.length);
+export function* sectionBatches(sections: Section[]) {
   for (let index = 0; index < sections.length;) {
     const batch: Section[] = [];
     let size = 0;
@@ -95,23 +141,71 @@ export async function correctDocument(text: string, signal: AbortSignal,
       size += section.text.length;
       batch.push(section);
     }
-    let valid = false;
-    for (let attempt = 0; attempt < 2 && !valid; attempt++) {
+    yield batch.map(({ id, text }) => ({ id, text }));
+  }
+}
+
+export function parseBatch(response: string) {
+  try { return JSON.parse(response.trim().replace(/^\x60{3}(?:json)?\s*/i, '').replace(/\s*\x60{3}$/, '')); }
+  catch { return null; }
+}
+
+export function correctionIssue(before: string, after: string) {
+  if (!after || /[\r\n]/.test(after)) return 'structure';
+  if (before === after) return '';
+  if (before.length >= 24 && after.length < before.length * 0.75) return 'length';
+  const numbers = (s: string) => s.replace(/(\d)\s+%/g, '$1%').match(/[−-]?\d+(?:[.,:/-]\d+)*%?/g)?.join(' ');
+  if (numbers(before) !== numbers(after)) return 'numbers';
+  const quotes = (s: string) => [...s.matchAll(/„([^“”]+)[“”]|“([^”]+)”|"([^"]+)"|»([^«]+)«|«([^»]+)»/g)]
+    .map(q => q.slice(1).find(Boolean)).join('\n');
+  if (quotes(before) !== quotes(after)) return 'quotation';
+  // Avoid treating every capitalised German noun as a name.
+  const names = before.match(/(?<!\p{L})(?!(?:Der|Die|Das|Ein|Eine|Am|Im|In|Zum|Zur|Mit|Für|The|An|On)\s)(?:\p{Lu}[\p{Ll}-]+(?:\s+(?:von |van |de )?\p{Lu}[\p{Ll}-]+)+|\p{Lu}{2,}|\p{L}+\p{Ll}\p{Lu}\p{L}*)(?!\p{L})/gu) ?? [];
+  for (const name of names) {
+    if (!after.includes(name)) return 'name';
+  }
+  if (/(?:\[\d+\]|## (?:Corrected Draft|Korrigierte Fassung))/.test(after) && !/\[\d+\]/.test(before)) return 'structure';
+  return '';
+}
+
+export async function correctDocument(text: string, signal: AbortSignal,
+  request: (sections: Array<{ id: number; text: string; retryReason?: string }>) => Promise<string>,
+  progress: (completed: number, total: number) => void,
+  invalidResponse: string,
+  onUnchanged?: (id: number, issue: string) => void,
+  protectedTerms?: string[],
+) {
+  const { prefix, sections } = correctionSections(text);
+  const output = [prefix];
+  progress(0, sections.length);
+  let completed = 0;
+  for (const batch of sectionBatches(sections)) {
+    const accepted = new Map<number, string>();
+    const issues = new Map<number, string>();
+    for (let attempt = 0; attempt < 2 && accepted.size < batch.length; attempt++) {
       signal.throwIfAborted();
-      const response = await request(batch.map(({ id, text }) => ({ id, text })));
+      const pending = batch.filter(s => !accepted.has(s.id));
+      const response = await request(pending.map(s => ({ ...s, retryReason: issues.get(s.id) })));
       signal.throwIfAborted();
-      let parsed;
-      try { parsed = JSON.parse(response.trim().replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '')); } catch { continue; }
-      if (!Array.isArray(parsed?.sections) || parsed.sections.length !== batch.length) continue;
-      const byId = new Map<number, string>();
-      for (const row of parsed.sections) {
-        if (Number.isInteger(row?.id) && typeof row.text === 'string' && row.text.trim()) byId.set(row.id, row.text.trim());
+      const rows = parseBatch(response)?.sections;
+      if (!Array.isArray(rows)) continue;
+      for (const s of pending) {
+        const matches = rows.filter(row => row?.id === s.id);
+        const result = matches.length === 1 && typeof matches[0].text === 'string' ? matches[0].text.trim() : '';
+        const issue = correctionIssue(s.text, result) ||
+          (protectedTerms?.some(term => s.text.includes(term) && !result.includes(term)) ? 'fact' : '');
+        if (issue) issues.set(s.id, issue);
+        else accepted.set(s.id, result);
       }
-      valid = batch.every(s => byId.has(s.id));
-      if (valid) for (const s of batch) output.push(byId.get(s.id)!, s.after);
     }
-    if (!valid) throw new Error(invalidResponse);
-    progress(index, sections.length);
+    for (const s of batch) {
+      if (!accepted.has(s.id)) {
+        if (!onUnchanged) throw new Error(invalidResponse + ' (#' + s.id + ')');
+        onUnchanged(s.id, issues.get(s.id) || 'structure');
+      }
+      output.push(accepted.get(s.id) ?? s.text, sections[s.id - 1].after);
+    }
+    progress(completed += batch.length, sections.length);
   }
   return output.join('');
 }

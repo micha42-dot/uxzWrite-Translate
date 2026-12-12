@@ -1592,6 +1592,16 @@ function getChatsFilePath(sid: string): string {
   return path.join(CHATS_DIR, `${sid}.json`);
 }
 
+function chatSources(raw: unknown): ChatSearchSource[] | undefined {
+  if (!Array.isArray(raw)) return;
+  // A full fact check can cite multiple independent sets of search results.
+  return raw.filter(s => s && typeof s.url === 'string').map(s => ({
+    title: String(s.title || s.url).slice(0, 200),
+    url: s.url.slice(0, 1000),
+    snippet: String(s.snippet || '').slice(0, 500),
+  }));
+}
+
 function sanitizeChatSession(raw: unknown): ChatSession | null {
   if (!raw || typeof raw !== 'object') return null;
   const obj = raw as Record<string, unknown>;
@@ -1611,19 +1621,7 @@ function sanitizeChatSession(raw: unknown): ChatSession | null {
       const model = typeof m.model === 'string' ? m.model.slice(0, 120) : undefined;
       const msgCreatedAt = typeof m.createdAt === 'string' ? m.createdAt : createdAt;
       const searchQuery = typeof m.searchQuery === 'string' ? m.searchQuery.slice(0, 300) : undefined;
-      const sources = Array.isArray(m.sources)
-        ? m.sources
-            .filter(
-              (s): s is Record<string, unknown> =>
-                Boolean(s && typeof s === 'object' && typeof (s as { url?: unknown }).url === 'string')
-            )
-            .slice(0, 8)
-            .map((s) => ({
-              title: String(s.title || s.url).slice(0, 200),
-              url: String(s.url).slice(0, 1000),
-              snippet: String(s.snippet || '').slice(0, 500),
-            }))
-        : undefined;
+      const sources = chatSources(m.sources);
       const attachments = Array.isArray(m.attachments)
         ? m.attachments
             .filter((a): a is Record<string, unknown> => Boolean(a && typeof a === 'object'))
@@ -1652,9 +1650,7 @@ function sanitizeChatSession(raw: unknown): ChatSession | null {
               reasoning: typeof v.reasoning === 'string' ? v.reasoning.slice(0, 40000) : undefined,
               model: typeof v.model === 'string' ? v.model.slice(0, 120) : undefined,
               createdAt: typeof v.createdAt === 'string' ? v.createdAt : createdAt,
-              sources: Array.isArray(v.sources)
-                ? (v.sources as ChatSearchSource[]).slice(0, 8)
-                : undefined,
+              sources: chatSources(v.sources),
             }))
         : undefined;
       const activeVersionIndex = selectedVersion ? keptVersions.indexOf(selectedVersion) : undefined;
@@ -1899,6 +1895,8 @@ async function startServer() {
   app.disable('x-powered-by');
   app.set('trust proxy', 1);
   app.use('/api/chats', express.json({ limit: '12mb' }));
+  // Saved conversations include attachments, complete revisions and per-claim sources.
+  app.put('/api/chats/:id', express.json({ limit: '8mb' }));
   app.use(express.json({ limit: '1mb' }));
 
   // Lightweight gzip compression for JSON API payloads (excludes SSE streams)
