@@ -321,6 +321,7 @@ export interface ChatReplyVersion {
 }
 
 export interface ChatMessage {
+  taskStart?: boolean;
   documentRole?: 'source' | 'editor' | 'passage' | 'discussion' | 'saved' | 'decision';
   researchMode?: 'quick' | 'deep';
   researchCache?: string;

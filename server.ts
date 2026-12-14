@@ -1670,6 +1670,7 @@ function sanitizeChatSession(raw: unknown): ChatSession | null {
         attachments,
         interrupted: m.interrupted === true || undefined,
         correctionDraft: typeof m.correctionDraft === 'string' ? m.correctionDraft : undefined,
+        taskStart: role === 'user' && typeof m.taskStart === 'boolean' ? m.taskStart : undefined,
         documentRole: ['source', 'editor', 'passage', 'discussion', 'saved', 'decision'].includes(String(m.documentRole))
           ? m.documentRole as NonNullable<ChatSession['messages'][number]['documentRole']> : undefined,
         researchMode: m.researchMode === 'deep' ? 'deep' as const : m.researchMode === 'quick' ? 'quick' as const : undefined,

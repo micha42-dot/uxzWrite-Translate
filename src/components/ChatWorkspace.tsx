@@ -2,6 +2,7 @@ import { CHAT_PAGE_SIZE, compareChats, type ChatCursor } from '../lib/chatPages'
 import { correctDocument, correctionInput, correctionRequest, documentHistory, documentRole, isFactCheck, parseBatch, SECTION_PROMPT } from '../lib/fullCorrection';
 import { EditorialMemory, useEditorialMemory } from './EditorialMemory';
 import { estimateResearch, researchJournal, VERIFY_MEANING, type ResearchMode } from '../lib/research';
+import { startsTask, taskHistory, type TaskChoice } from '../lib/taskContext';
 import { checkFacts } from '../lib/factCheck';
 import { splitCorrectedDraftSection } from '../lib/correctedDraft';
 import { DEFAULT_CHAT_PROMPT, documentExcerpt, documentRanges, factCheckPrompt, forkChat, isBareFollowUp, modelHistory, researchContext, sourceNotes } from '../lib/chatContext';
@@ -235,7 +236,7 @@ export function ChatWorkspace({
     prevSearchConfiguredRef.current = isNowConfigured;
   }, [searchReady]);
 
-  type Composer = { text: string; files: ChatAttachment[]; reading: number };
+  type Composer = { task?: TaskChoice; text: string; files: ChatAttachment[]; reading: number };
   const [composers, setComposers] = useState<Record<string, Composer>>({});
   const [dragOver, setDragOver] = useState(false);
 
@@ -270,9 +271,10 @@ export function ChatWorkspace({
   }, [sessions, activeSessionId, draftSession]);
 
   const key = activeSession.id;
-  const documentState = useMemo(() => documentHistory(activeSession.messages), [activeSession.messages]);
+  const currentTask = useMemo(() => taskHistory(activeSession.messages), [activeSession.messages]);
+  const documentState = useMemo(() => documentHistory(currentTask), [currentTask]);
   const empty: Composer = { text: '', files: [], reading: 0 };
-  const { text: inputText, files: pendingAttachments, reading } = composers[key] ?? empty;
+  const { task = 'auto', text: inputText, files: pendingAttachments, reading } = composers[key] ?? empty;
   // Each callback closes over its originating session, even during asynchronous reads.
   function changeComposer(update: (value: Composer) => Composer, requireExisting = false) {
     startedComposing.current = true;
@@ -641,7 +643,8 @@ export function ChatWorkspace({
       setStreamingSessionId(null);
       return;
     }
-    const previousTurns = baseSession.messages.slice(0, actualUserIdx);
+    const previousTurns = taskHistory(baseSession.messages.slice(0, actualUserIdx), latestUserMsg);
+    const previousResearch = [...previousTurns].reverse().find(m => m.researchCache);
     const priorDocument = documentHistory(previousTurns);
     const presetCheck = baseSession.systemPrompt === factCheckPrompt(isEn)
       && !correctionRequest(latestUserMsg.content)
@@ -659,7 +662,7 @@ export function ChatWorkspace({
         updatedAt: new Date().toISOString(),
         messages: current.messages.map(m => {
           if (m.id !== targetAssistantMsgId) {
-            if (persist && journal && m.researchCache) return { ...m, researchCache: undefined };
+            if (persist && journal && m.id === previousResearch?.id) return { ...m, researchCache: undefined };
             return m;
           }
           const changes = { ...patch, ...(checkpoint ? { interrupted: true } : {}), sources: liveSources, searchQuery: searchQueryUsed };
@@ -734,7 +737,7 @@ export function ChatWorkspace({
         let protectedTerms: string[] | undefined;
         if (factCheck) {
           const mode = latestUserMsg.researchMode ?? researchMode;
-          const previous = [...baseSession.messages].reverse().find(m => m.researchCache);
+          const previous = baseSession.messages.find(m => m.id === targetAssistantMsgId && m.researchCache) ?? previousResearch;
           const scope = JSON.stringify([status.provider, status.model, mode, isEn, searchProviders, webSearchActive, memory.revision]);
           journal = researchJournal(scope, resume || reuse ? previous?.researchCache : undefined);
           let lastCheckpoint = 0;
@@ -837,19 +840,19 @@ export function ChatWorkspace({
     }
   }
 
-  async function handleSendMessage(overrideText?: string) {
-    const rawText = (overrideText ?? inputText).trim();
+  async function handleSendMessage() {
+    const rawText = inputText.trim();
     if ((!rawText && pendingAttachments.length === 0) || isStreaming || reading) return;
 
     const now = new Date().toISOString();
     const hasSelection = selection.text === draftText && selection.end > selection.start;
-    const edit = draftOpen && editSelection && hasSelection;
+    const edit = includeEditor && editSelection && hasSelection;
     const passage = hasSelection ? draftText.slice(selection.start, selection.end) : '';
     if (edit && passage.length > 16000) {
       setChatError(isEn ? 'Select at most 16,000 characters for a revision.' : 'Bitte für eine Überarbeitung höchstens 16.000 Zeichen markieren.');
       return;
     }
-    const draftContext = draftOpen && draftText && !(chooseTarget && target === 'chat') ? [
+    const draftContext = includeEditor && draftText && !(chooseTarget && target === 'chat') ? [
       'Current editor draft (reference):', documentExcerpt(draftText, rawText, 10000),
       ...(passage ? ['Selected passage:', edit ? passage : documentExcerpt(passage, rawText, 5000)] : []),
       ...(edit ? ['Return just the replacement text for the selected passage. Keep the surrounding text unchanged.'] : []),
@@ -859,14 +862,22 @@ export function ChatWorkspace({
       role: 'user',
       content: rawText,
       draftContext,
-      correctionDraft: draftOpen && !edit && correctionRequest(rawText) && (!chooseTarget || target === 'editor') ? draftText : undefined,
+      taskStart: newTask,
+      correctionDraft: includeEditor && !edit && correctionRequest(rawText) && (!chooseTarget || target === 'editor') ? draftText : undefined,
       attachments: pendingAttachments.length > 0 ? [...pendingAttachments] : undefined,
       createdAt: now,
     };
     userMsg.documentRole = edit ? 'passage' : documentRole(userMsg);
-    if (userMsg.documentRole === 'discussion' && !documentState.current && !correctionRequest(rawText) && rawText.length > 300 && rawText.includes('\n')) userMsg.documentRole = 'source';
+    if (userMsg.documentRole === 'discussion' && (!documentState.current || newTask) && !correctionRequest(rawText) && rawText.length > 300 && rawText.includes('\n')) userMsg.documentRole = 'source';
     if (userMsg.documentRole !== 'discussion' || !correctionInput(userMsg, activeSession.messages)) userMsg.correctionDraft = undefined;
     if (chooseTarget && target === 'editor' && userMsg.correctionDraft) userMsg.documentRole = 'editor';
+    if (newTask && !includeEditor) {
+      // Preserve the editor text but detach it from this and subsequent turns.
+      setDraftOpen(false);
+      setEditSelection(false);
+      setSelection({ start: 0, end: 0, text: '' });
+      setSuggestion(null);
+    }
     setDraftTarget(null);
     if (checkingFacts) userMsg.researchMode = researchMode;
     const assistantMsgId = `msg_${crypto.randomUUID().slice(0, 12)}`;
@@ -962,9 +973,13 @@ export function ChatWorkspace({
     if (!target || target.role !== 'user') return;
 
     const assistantMsgId = `msg_${crypto.randomUUID().slice(0, 12)}`;
+    const edited = { content: trimmed, attachments: target.attachments };
+    const taskStart = target.taskStart || startsTask(taskHistory(activeSession.messages.slice(0, userMsgIndex)), edited);
     const updatedUserMsg: ChatMessage = {
       ...target,
-      documentRole: documentRole({ ...target, documentRole: undefined, content: trimmed }),
+      taskStart,
+      ...(taskStart ? { draftContext: undefined, correctionDraft: undefined } : {}),
+      documentRole: documentRole(edited),
       content: trimmed,
       createdAt: now,
     };
@@ -1176,8 +1191,14 @@ export function ChatWorkspace({
   );
 
   const shortModelName = status.model.split('/').pop() || status.model;
-  const draftRequest = !editSelection && correctionRequest(inputText);
-  const chooseTarget = Boolean(draftOpen && draftText && documentState.current && documentState.current !== draftText
+  const automaticStart = useMemo(() => startsTask(currentTask, {
+    content: inputText, attachments: pendingAttachments,
+    documentRole: editSelection && selection.text === draftText && selection.end > selection.start ? 'passage' : undefined,
+  }), [currentTask, inputText, pendingAttachments, editSelection, selection, draftText]);
+  const newTask = currentTask.length > 0 && (task === 'new' || task === 'auto' && automaticStart);
+  const includeEditor = draftOpen && (!newTask || /\b(?:editor|editorentwurf|editorfenster)\b/i.test(inputText.split(/[:\n]/, 1)[0]));
+  const draftRequest = !(includeEditor && editSelection) && correctionRequest(inputText);
+  const chooseTarget = Boolean(!newTask && includeEditor && draftText && documentState.current && documentState.current !== draftText
     && draftRequest && !draftRequest.pasted && !pendingAttachments.length
     && !/(?:original|editor|vorherige|vorletzte|previous|(?:fassung|version|revision)\s*\d)/i.test(draftRequest.instruction));
   const target = draftTarget ?? (documentState.editor && documentState.editor !== draftText ? 'editor' : 'chat');
@@ -1187,12 +1208,13 @@ export function ChatWorkspace({
   const estimate = useMemo(() => {
     if (!checkingFacts) return null;
     const request: ChatMessage = { role: 'user', content: inputText, id: '', createdAt: '', attachments: pendingAttachments,
-      correctionDraft: draftOpen && (!chooseTarget || target === 'editor') ? draftText : undefined,
+      taskStart: newTask,
+      correctionDraft: includeEditor && (!chooseTarget || target === 'editor') ? draftText : undefined,
       documentRole: chooseTarget && target === 'editor' ? 'editor' : undefined };
     const text = correctionInput(request, activeSession.messages)?.text ??
       (factPreset ? pendingAttachments.map(f => f.content).join('\n') || inputText : '');
     return text ? estimateResearch(text, researchMode, webSearchEnabled ? searchProviders.length : 0) : null;
-  }, [checkingFacts, chooseTarget, target, factPreset, inputText, pendingAttachments, draftText, draftOpen, activeSession.messages, researchMode, webSearchEnabled, searchProviders.length]);
+  }, [checkingFacts, chooseTarget, target, factPreset, inputText, pendingAttachments, draftText, includeEditor, newTask, activeSession.messages, researchMode, webSearchEnabled, searchProviders.length]);
 
   return (
     <div
@@ -1623,6 +1645,11 @@ export function ChatWorkspace({
                     const isEditing = editingMessageId === msg.id;
                     return (
                       <div key={msg.id} className="group flex flex-col items-end gap-1.5">
+                        {msg.taskStart && <div role="separator" className="flex items-center gap-3 w-full py-2 text-xs text-neutral-500">
+                          <span className="flex-1 border-t border-neutral-300 dark:border-neutral-700" />
+                          {isEn ? 'New task' : 'Neue Aufgabe'}
+                          <span className="flex-1 border-t border-neutral-300 dark:border-neutral-700" />
+                        </div>}
                         {msg.attachments && msg.attachments.length > 0 && (
                           <div className="flex flex-wrap justify-end gap-1.5 max-w-[85%]">
                             {msg.attachments.map((att, i) => (
@@ -2054,6 +2081,21 @@ export function ChatWorkspace({
                 </button>
               </div>
 
+              {currentTask.length > 0 && (
+                <label className="inline-flex items-center gap-2 text-xs text-neutral-600 dark:text-neutral-300">
+                  {isEn ? 'Context' : 'Kontext'}
+                  <select value={task} onChange={event => {
+                    const value = event.target.value as TaskChoice;
+                    changeComposer(c => ({ ...c, task: value }));
+                  }} className="rounded-md border bg-white dark:bg-neutral-950 py-1 px-2">
+                    <option value="auto">{isEn ? 'Automatic' : 'Automatisch'}{inputText.trim() || pendingAttachments.length
+                      ? ' · ' + (automaticStart ? (isEn ? 'New task' : 'Neue Aufgabe') : (isEn ? 'Continue' : 'Fortsetzen')) : ''}</option>
+                    <option value="new">{isEn ? 'New task' : 'Neue Aufgabe'}</option>
+                    <option value="continue">{isEn ? 'Continue current task' : 'Bisherige Aufgabe fortsetzen'}</option>
+                  </select>
+                  {newTask && <span>{isEn ? 'Without earlier messages' : 'Ohne frühere Nachrichten'}</span>}
+                </label>
+              )}
               {chooseTarget && <label className="flex items-center gap-2 text-xs">
                 {isEn ? 'Use text from' : 'Textquelle'}
                 <select className="rounded border bg-white dark:bg-neutral-950 p-1" value={target}

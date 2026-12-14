@@ -1,5 +1,6 @@
 import type { ChatMessage, ChatSearchSource, ChatSession } from '../types';
 import { correctionRequest, documentHistory } from './fullCorrection.ts';
+import { isBareFollowUp, taskHistory } from './taskContext.ts';
 
 export const DEFAULT_CHAT_PROMPT = [
   'Follow the current request and answer in the user’s language.',
@@ -28,10 +29,7 @@ export const SEARCH_PLAN_PROMPT = [
   'Use only necessary public search terms.',
 ].join(' ');
 
-export function isBareFollowUp(text: string): boolean {
-  const phrase = text.trim().toLowerCase().replace(/^[„“"'«]+|[.,!?”“"'»]+$/g, '').trim();
-  return /^(?:(?:und|aber|also|and|but|so)\s+)?(?:stimmt (?:das|dies|es)(?: (?:jetzt|denn|wirklich|auch|nun|so))*|ist (?:das|dies|es)(?: (?:so|jetzt|wirklich))* (?:richtig|korrekt|wahr)|sicher|bist du (?:dir )?sicher|is (?:that|this|it)(?: really)? (?:right|true|correct|accurate)|are you sure|weiter(?: so)?|mach weiter|continue|go on|really|wirklich)$/.test(phrase);
-}
+export { isBareFollowUp } from './taskContext.ts';
 
 export function parseSearchPlan(input: unknown): string[] | null {
   if (!Array.isArray(input) || !input.every(q => typeof q === 'string' && q.trim().length > 2)) return null;
@@ -122,6 +120,7 @@ export function chatTurnContent(message: ChatMessage, query: string, attachmentB
 }
 
 export function researchContext(history: ChatMessage[], latest: ChatMessage): string {
+  history = taskHistory(history, latest);
   const previous = history.filter(m => m.content || m.attachments?.length);
   const anchor = [...previous].reverse().find(m => m.role === 'user' && (m.content.length > 200 || m.attachments?.length || m.draftContext));
   const recent = previous.slice(-4);
@@ -139,6 +138,7 @@ export function researchContext(history: ChatMessage[], latest: ChatMessage): st
 }
 
 export function modelHistory(history: ChatMessage[], latest: ChatMessage, evidence: string) {
+  history = taskHistory(history, latest);
   const current = chatTurnContent(latest, latest.content);
   const turns = [{ role: latest.role, content: [documentExcerpt(current, latest.content, 48000), evidence].filter(Boolean).join('\n\n') }];
   const working = documentContext(history, latest, 3500);

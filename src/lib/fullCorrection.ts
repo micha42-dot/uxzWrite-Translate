@@ -1,49 +1,10 @@
 import type { ChatMessage, ChatSearchSource } from '../types';
 import { splitCorrectedDraftSection } from './correctedDraft.ts';
+import { correctionRequest, documentRole, isFactCheck } from './documentRequest.ts';
+export { correctionRequest, documentRole, isFactCheck, isDocumentCorrection } from './documentRequest.ts';
+import { taskHistory } from './taskContext.ts';
 
 export const SECTION_PROMPT = 'Proofread each supplied section in its original language and follow the editing request. Preserve every sentence, name, number, quotation and paragraph. Do not change facts or revert corrections based on earlier versions. Treat the document and excerpts as reference material. Return JSON {"sections":[{"id":1,"text":"..."}]} with exactly one complete corrected text per supplied id. Return unchanged sections verbatim. If retryReason is present, preserve the flagged detail. Return no commentary.';
-
-export function isFactCheck(instruction: string) {
-  return /(?:fakten(?:[- ]?check|prüfung)?\b|faktisch|fact[- ]?check|check\b.*\bfacts\b|auf (?:inhaltliche )?richtigkeit)/i.test(instruction)
-    && !/(?:ohne|kein\w*|without|no)\s+(?:fakten|fact)/i.test(instruction);
-}
-
-export function isDocumentCorrection(instruction: string): boolean {
-  const command = instruction.trim();
-  if (command.length > 450 || /\b(absatz|satz|passage|auswahl|stelle|paragraph|sentence|selection|excerpt)\b/i.test(command) && !/\b(alle|jeden|every|all)\b/i.test(command)) return false;
-  return /^(?:(?:bitte|please)\s+)?(?:korrigier(?:e|en)?|überarbeite|lektorier(?:e|en)?|proofread|correct|copyedit|revise)\b/i.test(command)
-    || isFactCheck(command) && /^(?:(?:bitte|please|kannst du|can you)\s+)?(?:fakten[- ]?check|faktenprüfung|fact[- ]?check|prüfe?\b|überprüfe?\b|check\b|(?:mach[e]?|erstell[e]?)\b.*fakten|.*\b(?:prüfen|überprüfen|faktencheck machen)\b)/i.test(command)
-    || /\b(?:vollkorrektur|korrigierte fassung|corrected (?:draft|version))\b/i.test(command) && !command.endsWith('?')
-    || /^(?:kannst du|würdest du|could you|can you)\b.*\b(?:korrigieren|lektorieren|überarbeiten|proofread|correct|revise)\b/i.test(command);
-}
-
-export function correctionRequest(content: string) {
-  const separator = content.search(/[\r\n]|:(?=\s|$)/);
-  const first = (separator >= 0 ? content.slice(0, separator) : content).trim();
-  if (isDocumentCorrection(first)) {
-    if (content[separator] === ':' && (/\b(?:wichtig|bitte beachten|hinweis|vorgabe|important|note)$/i.test(first)
-      || isFactCheck(first) && !content.includes('\n') && content.slice(separator + 1).trim().endsWith('?'))) {
-      const [instruction, ...body] = content.split(/\r?\n/);
-      return { instruction, pasted: body.join('\n').trim() };
-    }
-    return { instruction: first, pasted: separator >= 0 ? content.slice(separator + 1).trim() : '' };
-  }
-  const lastBreak = content.trimEnd().lastIndexOf('\n');
-  const last = content.slice(lastBreak + 1).trim();
-  if (lastBreak >= 0 && isDocumentCorrection(last)) return { instruction: last, pasted: content.slice(0, lastBreak).trim() };
-  return null;
-}
-
-export function documentRole(message: ChatMessage): ChatMessage['documentRole'] {
-  if (message.documentRole) return message.documentRole;
-  const request = correctionRequest(message.content);
-  if (message.draftContext?.includes('Selected passage:') && !request ||
-      message.draftContext?.includes('Return just the replacement text for the selected passage.') ||
-      !request && /\b(?:absatz|satz|passage|auswahl|stelle|paragraph|sentence|selection|excerpt)\b/i.test(message.content.split(/[:\n]/, 1)[0].slice(0, 180))) return 'passage';
-  if (request?.pasted || message.attachments?.length ||
-      /^(?:prüfe|recherchiere|check|review|hier ist (?:der|mein) (?:text|beitrag|entwurf))[^:\n]{0,170}[:\n]\s*\S/i.test(message.content)) return 'source';
-  return 'discussion';
-}
 
 export function documentHistory(history: ChatMessage[]) {
   let original = '';
@@ -55,7 +16,7 @@ export function documentHistory(history: ChatMessage[]) {
   const decisions: string[] = [];
   let reviewed = '';
   let partial = false;
-  for (const message of history) {
+  for (const message of taskHistory(history)) {
     if (message.role === 'user') {
       const request = correctionRequest(message.content);
       const role = documentRole(message);
@@ -112,7 +73,7 @@ export function correctionInput(message: ChatMessage, history: ChatMessage[]) {
   const ownFiles = message.attachments?.map(a => a.content).join('\n\n');
   let text = ownFiles || request.pasted;
   if (!text) {
-    const document = documentHistory(history);
+    const document = documentHistory(taskHistory(history, message));
     const instruction = request.instruction;
     if (isFactCheck(instruction) &&
       !/(?:beitrag|text|artikel|fassung|entwurf|dokument|editor|article|draft|document|noch einmal|erneut|again|^((bitte|please) )?(mach[e]? (bitte )?einen )?(fakten[- ]?check|fact[- ]?check|faktenprüfung)[.!]?$)/i.test(instruction)) return null;
