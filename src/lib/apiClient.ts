@@ -1253,8 +1253,10 @@ async function executeWebSearchStatic(params: {
   searxngUrl: string;
   query: string;
   maxResults?: number;
+  deep?: boolean;
   signal?: AbortSignal;
 }): Promise<ChatSearchSource[]> {
+  const deep = params.deep === true;
   const maxResults = Math.min(8, Math.max(1, params.maxResults || 5));
   const query = params.query.trim().slice(0, 600);
   if (!query) return [];
@@ -1274,12 +1276,12 @@ async function executeWebSearchStatic(params: {
           api_key: params.apiKey,
           query,
           max_results: maxResults,
-          search_depth: 'basic',
+          search_depth: deep ? 'advanced' : 'basic', include_raw_content: deep,
         }),
       });
       if (!res.ok) throw new Error(`Tavily HTTP ${res.status}`);
       const json = (await res.json()) as {
-        results?: Array<{ title?: string; url?: string; content?: string; score?: number }>;
+        results?: Array<{ title?: string; url?: string; raw_content?: string; content?: string; score?: number }>;
       };
       return (json.results || [])
         .filter((r) => typeof r.url === 'string' && /^https?:\/\//i.test(r.url))
@@ -1287,6 +1289,7 @@ async function executeWebSearchStatic(params: {
         .map((r) => ({
           title: (r.title || r.url || '').slice(0, 200),
           url: r.url!,
+          pageText: deep && typeof r.raw_content === 'string' ? r.raw_content.slice(0, 30000) : undefined,
           snippet: (r.content || '').replace(/\s+/g, ' ').trim().slice(0, 500),
           score: typeof r.score === 'number' ? r.score : undefined,
         }));
@@ -1297,7 +1300,7 @@ async function executeWebSearchStatic(params: {
         method: 'POST',
         signal: params.signal,
         headers: { 'Content-Type': 'application/json', 'x-api-key': params.apiKey },
-        body: JSON.stringify({ query, numResults: maxResults, contents: { text: { maxCharacters: 450 } } }),
+        body: JSON.stringify({ query, numResults: maxResults, contents: { text: { maxCharacters: deep ? 30000 : 450 } } }),
       });
       if (!res.ok) throw new Error(`Exa HTTP ${res.status}`);
       const json = (await res.json()) as {
@@ -1309,6 +1312,7 @@ async function executeWebSearchStatic(params: {
         .map((r) => ({
           title: (r.title || r.url || '').slice(0, 200),
           url: r.url!,
+          pageText: deep && typeof r.text === 'string' ? r.text.slice(0, 30000) : undefined,
           snippet: (r.text || '').replace(/\s+/g, ' ').trim().slice(0, 500),
           score: typeof r.score === 'number' ? r.score : undefined,
         }));
@@ -1396,7 +1400,8 @@ export async function executeWebSearch(
   query: string,
   maxResults = 5,
   signal?: AbortSignal,
-  provider?: SearchProviderId
+  provider?: SearchProviderId,
+  deep = false
 ): Promise<
   | { ok: true; provider: SearchProviderId; sources: ChatSearchSource[] }
   | { ok: false; error: string; notConfigured?: boolean }
@@ -1406,7 +1411,7 @@ export async function executeWebSearch(
 
   if (isSupabaseConfigured()) {
     const res = await invokeSupabaseProxy<{ provider: SearchProviderId; sources: ChatSearchSource[] }>(
-      { action: 'search', query: cleanQuery, maxResults, provider },
+      { action: 'search', query: cleanQuery, maxResults, provider, deep },
       signal
     );
     if (!res.ok) {
@@ -1433,7 +1438,7 @@ export async function executeWebSearch(
           'Content-Type': 'application/json',
           ...getBackendFallbackHeaders(undefined, provider),
         },
-        body: JSON.stringify({ query: cleanQuery, maxResults, provider }),
+        body: JSON.stringify({ query: cleanQuery, maxResults, provider, deep }),
       });
       const data = (await res.json().catch(() => ({}))) as {
         provider?: SearchProviderId;
@@ -1483,6 +1488,7 @@ export async function executeWebSearch(
       searxngUrl: memorySearxngUrl,
       query: cleanQuery,
       maxResults,
+      deep,
       signal,
     });
     return { ok: true, provider: target, sources };

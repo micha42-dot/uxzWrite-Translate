@@ -295,6 +295,7 @@ export const DEFAULT_STARTER_RULES: WritingRule[] = [
 ];
 
 export interface ChatSearchSource {
+  pageText?: string;
   title: string;
   url: string;
   snippet: string;
@@ -320,6 +321,9 @@ export interface ChatReplyVersion {
 }
 
 export interface ChatMessage {
+  documentRole?: 'source' | 'editor' | 'passage' | 'discussion' | 'saved' | 'decision';
+  researchMode?: 'quick' | 'deep';
+  researchCache?: string;
   interrupted?: boolean;
   id: string;
   role: 'user' | 'assistant';

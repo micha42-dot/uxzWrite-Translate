@@ -25,6 +25,16 @@ Of course, it isn't turnkey out of the box — you still need an API key from [O
 - **Deep Thinking & Rich Markdown**: Multi-turn chat workspace inspired by [DeepSeek Chat Demo](https://github.com/deepseek-ai/chat-demo) with collapsible reasoning accordions (`reasoning_content`, Anthropic `thinking_delta`, `<think>...</think>`), XSS-safe Markdown + code copy, response branching (`1/2`), edit-and-resend, voice dictation, Read Aloud, file attachments, and one-click **Open in Editor** / **Translate** handoff.
 - **Web search with inline citations** supports **Tavily**, **LangSearch**, **Brave Search**, **Serper (Google)**, **Exa**, and **SearXNG**. Under **Web Search APIs**, choose a default and optionally select additional configured providers. Each selected provider receives each planned query. The chat combines their results and removes duplicate source links.
 
+### Editorial workflow
+
+Open **Draft** in the chat to compare the writing editor with the original or a saved version. Select individual edits or apply a whole version. **Save version in chat** stores a snapshot with the conversation. The editor itself stays in memory. Use **Decisions** for instructions specific to this document. Select a passage to discuss it or request a replacement. **Findings** shows the reviewed text alongside the cited evidence.
+
+**Fact-Check Draft** offers a quick check and deep research. The estimate assumes roughly one claim per 300 characters. Actual request counts and charges depend on the model, providers, retries, and number of claims. Deep research asks Tavily and Exa for page text when available, processes bounded excerpts and checks proposed findings in a separate call to the selected model. Other providers may return only snippets. Review cited sources before publication.
+
+Research checkpoints are saved with the chat. Matching results can be reused for 24 hours. Turn off reuse to check again from scratch. Use **Resume research** after an interruption. Incomplete claims and sections outside the checkpoint size limit may be processed again.
+
+**Memory** is optional. Only manually entered preferences are stored locally in the browser, separately for signed-in accounts. When enabled, relevant preferences are sent to the configured model. Source preferences may influence public searches. You can edit, disable or delete the entries. Existing conversations retain their messages and research results.
+
 ### Multi-Provider APIs & OpenRouter Alternatives
 Switch providers anytime in the API drawer or the **Models** browser — per-provider keys, base URLs, and selected models are remembered independently:
 - **Multi-Model Routers**: OpenRouter (incl. `openrouter/free` & Zero Data Retention routing), **Requesty** (Global + EU GDPR endpoint `router.eu.requesty.ai`), **Hugging Face Inference Router**, **Together AI**, **Groq**, and **Cerebras**.

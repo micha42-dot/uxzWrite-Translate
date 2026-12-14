@@ -758,6 +758,7 @@ Deno.serve(async (req: Request) => {
 
     // 4. WEB SEARCH
     if (action === 'search') {
+      const deep = body.deep === true;
       const query = typeof body.query === 'string' ? body.query.trim().slice(0, 600) : '';
       if (!query) return jsonRes({ error: 'Bitte gib eine Suchanfrage ein.' }, 400);
       const maxResults = Math.min(8, Math.max(1, Number(body.maxResults) || 5));
@@ -781,16 +782,17 @@ Deno.serve(async (req: Request) => {
         const res = await fetch('https://api.tavily.com/search', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ api_key: creds.apiKey, query, max_results: maxResults, search_depth: 'basic' }),
+          body: JSON.stringify({ api_key: creds.apiKey, query, max_results: maxResults, search_depth: deep ? 'advanced' : 'basic', include_raw_content: deep }),
         });
         if (!res.ok) return jsonRes({ error: `Tavily HTTP ${res.status}` }, 502);
-        const j = (await res.json()) as { results?: Array<{ title?: string; url?: string; content?: string }> };
+        const j = (await res.json()) as { results?: Array<{ title?: string; url?: string; raw_content?: string; content?: string }> };
         return jsonRes({
           provider: targetSearch,
           query,
           sources: (j.results || []).filter((r) => r.url).map((r) => ({
             title: (r.title || r.url || '').slice(0, 200),
             url: r.url!,
+            pageText: deep && typeof r.raw_content === 'string' ? r.raw_content.slice(0, 30000) : undefined,
             snippet: (r.content || '').replace(/\s+/g, ' ').trim().slice(0, 500),
           })),
         });
@@ -837,7 +839,7 @@ Deno.serve(async (req: Request) => {
         const res = await fetch('https://api.exa.ai/search', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', 'x-api-key': creds.apiKey },
-          body: JSON.stringify({ query, numResults: maxResults, contents: { text: { maxCharacters: 450 } } }),
+          body: JSON.stringify({ query, numResults: maxResults, contents: { text: { maxCharacters: deep ? 30000 : 450 } } }),
         });
         if (!res.ok) return jsonRes({ error: `Exa HTTP ${res.status}` }, 502);
         const j = (await res.json()) as { results?: Array<{ title?: string; url?: string; text?: string }> };
@@ -847,6 +849,7 @@ Deno.serve(async (req: Request) => {
           sources: (j.results || []).filter((r) => r.url).map((r) => ({
             title: (r.title || r.url || '').slice(0, 200),
             url: r.url!,
+            pageText: deep && typeof r.text === 'string' ? r.text.slice(0, 30000) : undefined,
             snippet: (r.text || '').replace(/\s+/g, ' ').trim().slice(0, 500),
           })),
         });

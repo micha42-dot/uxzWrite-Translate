@@ -92,11 +92,13 @@ export function sourceNotes(sources: ChatSearchSource[]): string {
 
 function documentContext(history: ChatMessage[], latest: ChatMessage, budget: number): string {
   if (latest.attachments?.length || correctionRequest(latest.content)?.pasted) return '';
-  const { current, revisions, findings, findingSources } = documentHistory(history);
-  if (!revisions.length || !current) return '';
+  const { current, findings, findingSources, decisions, reviewed } = documentHistory(history);
+  if (!current && !decisions.length) return '';
   const query = latest.content;
-  const parts = ['Latest complete chat revision (reference):', documentExcerpt(current, query, budget)];
+  const parts = current ? ['Latest complete chat revision (reference):', documentExcerpt(current, query, budget)] : [];
+  if (decisions.length) parts.push('Editorial decisions for this document:', decisions.join('\n').slice(-1500));
   if (findings) {
+    if (reviewed !== current) parts.push('The draft changed after this review. Recheck changed claims.');
     parts.push('Earlier findings, including unresolved claims (reference):', documentExcerpt(findings, query, budget));
     if (findingSources.length) parts.push(documentExcerpt(sourceNotes(findingSources), query, budget));
   }

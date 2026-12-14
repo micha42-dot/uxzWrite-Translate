@@ -1,4 +1,5 @@
-import { useMemo } from 'react';
+import { useMemo, useState } from 'react';
+import { DocumentTools, type DocumentProps } from './DocumentTools';
 import { computeWordDiff } from '../lib/diff';
 
 export interface DraftSuggestion {
@@ -9,7 +10,7 @@ export interface DraftSuggestion {
   replacement: string;
 }
 
-interface Props {
+interface Props extends DocumentProps {
   english: boolean;
   text: string;
   onOpenEditor: () => void;
@@ -22,7 +23,14 @@ interface Props {
   dismiss: () => void;
 }
 
-export function ChatDraftPanel({ english, text, onOpenEditor, onChange, onSelect, hasSelection, edit, onEdit, suggestion, dismiss }: Props) {
+export function ChatDraftPanel({ english, text, onOpenEditor, onChange, onSelect, hasSelection, edit, onEdit, suggestion, dismiss, ...tools }: Props) {
+  const [backup, setBackup] = useState<string | null>(null);
+  function apply(value: string) {
+    setBackup(text);
+    onChange(value);
+    onEdit(false);
+    dismiss();
+  }
   const diff = useMemo(() => suggestion && computeWordDiff(
     suggestion.original.slice(suggestion.start, suggestion.end), suggestion.replacement
   ), [suggestion]);
@@ -35,6 +43,10 @@ export function ChatDraftPanel({ english, text, onOpenEditor, onChange, onSelect
           {english ? 'Open draft in editor' : 'Entwurf im Editor öffnen'}
         </button>
       </div>
+      <DocumentTools {...tools} english={english} text={text} apply={apply}/>
+      {backup !== null && <button type="button" className="self-start text-xs underline" onClick={() => apply(backup)}>
+        {english ? 'Restore previous text' : 'Vorherigen Text wiederherstellen'}
+      </button>}
       <textarea id="chat-editor-draft" value={text}
         onChange={event => onChange(event.target.value)}
         onSelect={event => {
@@ -48,6 +60,9 @@ export function ChatDraftPanel({ english, text, onOpenEditor, onChange, onSelect
         <input type="checkbox" checked={hasSelection && edit} disabled={!hasSelection} onChange={event => onEdit(event.target.checked)} />
         {english ? 'Suggest a revision for the selected passage' : 'Änderung für die markierte Passage vorschlagen'}
       </label>
+      {hasSelection && <button type="button" onClick={tools.comment} className="self-start rounded border px-2 py-1 text-xs">
+        {english ? 'Discuss selection' : 'Markierung kommentieren'}
+      </button>}
       {suggestion && diff && (
         <section className="space-y-2 text-sm" aria-label={english ? 'Suggested change' : 'Änderungsvorschlag'}>
           <div className="max-h-40 overflow-auto whitespace-pre-wrap rounded border p-2">
@@ -59,9 +74,7 @@ export function ChatDraftPanel({ english, text, onOpenEditor, onChange, onSelect
           <div className="flex gap-2">
             <button type="button" className="rounded border px-2 py-1 disabled:opacity-40" disabled={Boolean(stale)} onClick={() => {
               if (text !== suggestion.original) return;
-              onChange(text.slice(0, suggestion.start) + suggestion.replacement + text.slice(suggestion.end));
-              dismiss();
-              onEdit(false);
+              apply(text.slice(0, suggestion.start) + suggestion.replacement + text.slice(suggestion.end));
             }}>{english ? 'Accept' : 'Annehmen'}</button>
             <button type="button" className="rounded border px-2 py-1" onClick={dismiss}>{english ? 'Discard' : 'Verwerfen'}</button>
           </div>

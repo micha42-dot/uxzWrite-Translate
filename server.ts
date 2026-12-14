@@ -1389,8 +1389,10 @@ async function executeSearchServer(params: {
   searxngUrl: string;
   query: string;
   maxResults?: number;
+  deep?: boolean;
   signal?: AbortSignal;
 }): Promise<ChatSearchSource[]> {
+  const deep = params.deep === true;
   const query = params.query.trim().slice(0, 600);
   const maxResults = Math.min(8, Math.max(1, params.maxResults || 5));
   if (!query) return [];
@@ -1408,7 +1410,7 @@ async function executeSearchServer(params: {
         api_key: params.apiKey || '',
         query,
         max_results: maxResults,
-        search_depth: 'basic',
+        search_depth: deep ? 'advanced' : 'basic', include_raw_content: deep,
         include_answer: false,
       }),
     });
@@ -1417,7 +1419,7 @@ async function executeSearchServer(params: {
       throw new OutboundUrlError(`Tavily-Fehler (HTTP ${res.status}): ${txt.slice(0, 180)}`, res.status === 401 ? 401 : 502);
     }
     const json = (await res.json()) as {
-      results?: Array<{ title?: string; url?: string; content?: string; score?: number }>;
+      results?: Array<{ title?: string; url?: string; raw_content?: string; content?: string; score?: number }>;
     };
     return (json.results || [])
       .filter((r) => typeof r.url === 'string' && /^https?:\/\//i.test(r.url))
@@ -1425,6 +1427,7 @@ async function executeSearchServer(params: {
       .map((r) => ({
         title: (r.title || r.url || '').slice(0, 200),
         url: r.url!,
+        pageText: deep && typeof r.raw_content === 'string' ? r.raw_content.slice(0, 30000) : undefined,
         snippet: (r.content || '').replace(/\s+/g, ' ').trim().slice(0, 500),
         score: typeof r.score === 'number' ? r.score : undefined,
       }));
@@ -1497,7 +1500,7 @@ async function executeSearchServer(params: {
       body: JSON.stringify({
         query,
         numResults: maxResults,
-        contents: { text: { maxCharacters: 450 } },
+        contents: { text: { maxCharacters: deep ? 30000 : 450 } },
       }),
     });
     if (!res.ok) {
@@ -1513,6 +1516,7 @@ async function executeSearchServer(params: {
       .map((r) => ({
         title: (r.title || r.url || '').slice(0, 200),
         url: r.url!,
+        pageText: deep && typeof r.text === 'string' ? r.text.slice(0, 30000) : undefined,
         snippet: (r.text || '').replace(/\s+/g, ' ').trim().slice(0, 500),
         score: typeof r.score === 'number' ? r.score : undefined,
       }));
@@ -1666,6 +1670,10 @@ function sanitizeChatSession(raw: unknown): ChatSession | null {
         attachments,
         interrupted: m.interrupted === true || undefined,
         correctionDraft: typeof m.correctionDraft === 'string' ? m.correctionDraft : undefined,
+        documentRole: ['source', 'editor', 'passage', 'discussion', 'saved', 'decision'].includes(String(m.documentRole))
+          ? m.documentRole as NonNullable<ChatSession['messages'][number]['documentRole']> : undefined,
+        researchMode: m.researchMode === 'deep' ? 'deep' as const : m.researchMode === 'quick' ? 'quick' as const : undefined,
+        researchCache: typeof m.researchCache === 'string' && m.researchCache.length <= 400000 ? m.researchCache : undefined,
         draftContext: typeof m.draftContext === 'string' ? m.draftContext.slice(0, 32000) : undefined,
         versions,
         activeVersionIndex,
@@ -1894,9 +1902,8 @@ async function startServer() {
   const app = express();
   app.disable('x-powered-by');
   app.set('trust proxy', 1);
-  app.use('/api/chats', express.json({ limit: '12mb' }));
   // Saved conversations include attachments, complete revisions and per-claim sources.
-  app.put('/api/chats/:id', express.json({ limit: '8mb' }));
+  app.use('/api/chats', express.json({ limit: '12mb' }));
   app.use(express.json({ limit: '1mb' }));
 
   // Lightweight gzip compression for JSON API payloads (excludes SSE streams)
@@ -3171,6 +3178,7 @@ async function startServer() {
         searxngUrl: auth.searxngUrl,
         query: query.trim(),
         maxResults: typeof maxResults === 'number' ? maxResults : 5,
+        deep: req.body.deep === true,
       });
       res.json({ provider: auth.provider, query: query.trim(), sources });
     } catch (err) {
@@ -3308,7 +3316,7 @@ async function startServer() {
     const sid = ensureSessionId(req, res);
     const systemParts: string[] = [];
     if (typeof systemPrompt === 'string' && systemPrompt.trim().length > 0) {
-      systemParts.push(systemPrompt.trim().slice(0, 4000));
+      systemParts.push(systemPrompt.trim().slice(0, 8000));
     } else {
       systemParts.push(DEFAULT_CHAT_PROMPT);
     }

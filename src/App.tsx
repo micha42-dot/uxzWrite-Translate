@@ -138,6 +138,9 @@ export default function App() {
 
   // Editor state (never persisted in localStorage)
   const [sourceText, setSourceText] = useState('');
+  const [editorBackup, setEditorBackup] = useState<{ text: string; refined: string; changes: ChangeItem[] } | null>(null);
+  const [memoryEpoch, setMemoryEpoch] = useState(0);
+  const account = authSession?.user.id ?? 'local';
   const [refinedText, setRefinedText] = useState('');
   const [sourceLang, setSourceLang] = useState<SourceLanguageId>('auto');
   const [mode, setMode] = useState<RewriteMode>('style');
@@ -296,6 +299,7 @@ export default function App() {
     setTeamAdminOpen(false);
     setSettingsOpen(false);
     setHistory([]);
+    setEditorBackup(null);
     setSourceText('');
     setRefinedText('');
     setChanges([]);
@@ -349,6 +353,9 @@ export default function App() {
 
   async function handleClearAllLocalData() {
     const reset = await clearAllLocalData();
+    try { localStorage.removeItem('uxz_editorial_v1_' + account); } catch { /* browser storage blocked */ }
+    setMemoryEpoch(epoch => epoch + 1);
+    setEditorBackup(null);
     setStatus(reset.status);
     setPreferences(reset.preferences);
     setHistory([]);
@@ -494,6 +501,19 @@ export default function App() {
       />
 
       <main className={isChatTab ? 'flex-1 min-h-0 flex flex-col' : 'flex-1'}>
+        {activeTab === 'editor' && editorBackup && (
+          <div className="flex items-center justify-center gap-3 p-2 text-xs border-b bg-white dark:bg-neutral-950" role="status">
+            {uiLang === 'en' ? 'Draft received from chat' : 'Entwurf aus dem Chat übernommen'}
+            <button type="button" className="underline" onClick={() => {
+              const old = editorBackup;
+              setEditorBackup({ text: sourceText, refined: refinedText, changes });
+              setSourceText(old.text);
+              setRefinedText(old.refined);
+              setChanges(old.changes);
+            }}>{uiLang === 'en' ? 'Restore previous text' : 'Vorherigen Text wiederherstellen'}</button>
+            <button type="button" onClick={() => setEditorBackup(null)}>{uiLang === 'en' ? 'Dismiss' : 'Schließen'}</button>
+          </div>
+        )}
         {activeTab === 'editor' && (
           <WriteWorkspace
             status={status}
@@ -546,10 +566,11 @@ export default function App() {
 
         <Suspense fallback={null}>
           <div className={activeTab === 'chat' ? 'flex-1 flex min-h-0 w-full' : 'hidden'}>
-            <ChatWorkspace
+            <ChatWorkspace key={account + memoryEpoch} account={account}
               onOpenEditor={() => handleSelectTab('editor')}
               draftText={sourceText}
               onChangeDraft={(text) => {
+                setEditorBackup(previous => previous ?? { text: sourceText, refined: refinedText, changes });
                 setSourceText(text);
                 setRefinedText('');
                 setChanges([]);
@@ -558,6 +579,7 @@ export default function App() {
               preferences={preferences}
               onOpenSettings={openDrawer}
               onSendToEditor={(text) => {
+                if (text !== sourceText || refinedText) setEditorBackup({ text: sourceText, refined: refinedText, changes });
                 setSourceText(text);
                 setRefinedText('');
                 setChanges([]);
