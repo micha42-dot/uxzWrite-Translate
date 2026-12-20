@@ -517,6 +517,7 @@ export function splitIntoParagraphChunks(text: string, maxChunkChars = 2400): Pa
   if (!text.trim()) return [];
   const parts = text.split(/(\r?\n\s*\r?\n+)/);
   const paragraphs: ParagraphChunk[] = [];
+  const limit = Math.max(2, Math.floor(maxChunkChars) || 2400);
 
   for (let i = 0; i < parts.length; i += 2) {
     const body = parts[i] ?? '';
@@ -525,11 +526,20 @@ export function splitIntoParagraphChunks(text: string, maxChunkChars = 2400): Pa
       paragraphs[paragraphs.length - 1].separatorAfter += sep;
       continue;
     }
-    paragraphs.push({ text: body, separatorAfter: sep });
-  }
-
-  if (paragraphs.length <= 1) {
-    return [{ text, separatorAfter: '' }];
+    let rest = body;
+    while (rest.length > limit) {
+      const window = rest.slice(0, limit);
+      const boundary = window.search(/(?<=[.!?])\s+[^.!?]*$/);
+      const gap = boundary > limit / 2 ? boundary : window.search(/\s+\S*$/);
+      let cut = gap > 0 ? gap : limit;
+      if (/[\uD800-\uDBFF]/.test(rest[cut - 1])) cut--;
+      const separatorAfter = rest.slice(cut).match(/^\s+/)?.[0] ?? '';
+      paragraphs.push({ text: rest.slice(0, cut), separatorAfter });
+      rest = rest.slice(cut + separatorAfter.length);
+    }
+    if (rest) paragraphs.push({ text: rest, separatorAfter: sep });
+    else if (paragraphs.length) paragraphs[paragraphs.length - 1].separatorAfter += sep;
+    else paragraphs.push({ text: '', separatorAfter: sep });
   }
 
   const chunks: ParagraphChunk[] = [];
@@ -537,7 +547,7 @@ export function splitIntoParagraphChunks(text: string, maxChunkChars = 2400): Pa
     const prev = chunks[chunks.length - 1];
     if (
       prev &&
-      prev.text.length + prev.separatorAfter.length + para.text.length <= maxChunkChars
+      prev.text.length + prev.separatorAfter.length + para.text.length <= limit
     ) {
       prev.text = prev.text + prev.separatorAfter + para.text;
       prev.separatorAfter = para.separatorAfter;

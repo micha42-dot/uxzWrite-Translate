@@ -7,8 +7,8 @@ interface HistoryViewProps {
   entries: HistoryEntry[];
   loading: boolean;
   onLoadEntry: (entry: HistoryEntry) => void;
-  onDeleteEntry: (id: string) => void;
-  onClearAll: () => void;
+  onDeleteEntry: (id: string) => Promise<void>;
+  onClearAll: () => Promise<void>;
 }
 
 type HistoryFilter = 'all' | 'correction' | 'style' | 'translate';
@@ -22,6 +22,25 @@ export function HistoryView({
 }: HistoryViewProps) {
   const { uiLang } = useUiLang();
   const isEn = uiLang === 'en';
+
+  const [deleteFailed, setDeleteFailed] = useState(false);
+  const [deleting, setDeleting] = useState(false);
+  async function remove(id?: string) {
+    if (deleting) return;
+    if (!id && !window.confirm(isEn
+      ? 'Permanently clear the entire saved history, including entries on the server if connected?'
+      : 'Den gesamten Verlauf endgültig löschen? Bei Server- oder Kontobetrieb werden die dort gespeicherten Einträge gelöscht.')) return;
+    setDeleteFailed(false);
+    setDeleting(true);
+    try {
+      if (id) await onDeleteEntry(id);
+      else await onClearAll();
+    } catch {
+      setDeleteFailed(true);
+    } finally {
+      setDeleting(false);
+    }
+  }
 
   const [search, setSearch] = useState('');
   const [modeFilter, setModeFilter] = useState<HistoryFilter>('all');
@@ -106,7 +125,8 @@ export function HistoryView({
         {entries.length > 0 && (
           <button
             type="button"
-            onClick={onClearAll}
+            disabled={deleting}
+            onClick={() => void remove()}
             className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-rose-700 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/30 rounded-md border border-transparent hover:border-rose-200 dark:hover:border-rose-900/60 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
           >
             <Trash2 className="w-3.5 h-3.5" />
@@ -115,6 +135,9 @@ export function HistoryView({
         )}
       </div>
 
+      {deleteFailed && <p role="alert" className="text-sm text-rose-600">
+        {isEn ? 'Deletion not confirmed. Please retry.' : 'Löschen nicht bestätigt. Bitte erneut versuchen.'}
+      </p>}
       {loading ? (
         <div className="border border-neutral-300/90 dark:border-neutral-800 rounded-lg bg-white dark:bg-[#0C1019] shadow-sm divide-y divide-neutral-200 dark:divide-neutral-800">
           {[0, 1, 2].map((i) => (
@@ -202,7 +225,8 @@ export function HistoryView({
 
                     <button
                       type="button"
-                      onClick={() => onDeleteEntry(entry.id)}
+                      disabled={deleting}
+                      onClick={() => void remove(entry.id)}
                       aria-label={isEn ? 'Delete entry' : 'Eintrag löschen'}
                       className="p-1.5 text-neutral-400 hover:text-rose-600 dark:hover:text-rose-400 rounded-md transition-colors cursor-pointer"
                     >

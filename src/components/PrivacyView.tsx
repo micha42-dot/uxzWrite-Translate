@@ -30,15 +30,20 @@ export function PrivacyView({
 
   const [confirmClear, setConfirmClear] = useState(false);
   const [clearing, setClearing] = useState(false);
+  const [clearFailed, setClearFailed] = useState(false);
   const [cleared, setCleared] = useState(false);
 
   async function handleConfirmClear() {
     setClearing(true);
+    setClearFailed(false);
+    setCleared(false);
     try {
       await onClearAllData();
       setConfirmClear(false);
       setCleared(true);
       setTimeout(() => setCleared(false), 2600);
+    } catch {
+      setClearFailed(true);
     } finally {
       setClearing(false);
     }
@@ -126,6 +131,7 @@ export function PrivacyView({
           </div>
 
           <div className="flex items-center gap-2">
+            {clearFailed && <span role="alert" className="text-sm text-rose-600">{isEn ? 'Local reset incomplete. Check your browser storage.' : 'Lokales Löschen unvollständig. Bitte Browserspeicher prüfen.'}</span>}
             {cleared && (
               <span className="inline-flex items-center gap-1 text-xs font-medium text-emerald-700 dark:text-emerald-400">
                 <Check className="w-3.5 h-3.5" />
@@ -171,8 +177,8 @@ export function PrivacyView({
 
         <p className="text-sm leading-relaxed text-neutral-700 dark:text-neutral-300">
           {isEn
-            ? 'In static web mode (e.g. GitHub Pages or Cloudflare Pages), your configuration and saved entries are stored exclusively in your browser localStorage and never leave your device unless you trigger an API request. In Node server mode, API keys are never written to localStorage — only compressed inside an encrypted HttpOnly cookie:'
-            : 'Im statischen Web-Betrieb (z. B. über GitHub Pages oder Cloudflare Pages) werden deine Konfiguration und manuell gesicherten Einträge ausschließlich im localStorage deines Browsers abgelegt. Im Node-Server-Modus werden keine API-Schlüssel im localStorage gespeichert, sondern komprimiert und verschlüsselt im HttpOnly-Cookie gehalten:'}
+            ? 'This clears local üxz settings, keys, drafts and browser history, including chats in IndexedDB. Server and account data, sign-in and server cookies remain intact.'
+            : 'Gelöscht werden lokal gespeicherte üxz-Einstellungen, Schlüssel, Entwürfe und Verläufe einschließlich der Chats in IndexedDB. Server- und Kontodaten, Anmeldung und Server-Cookies bleiben erhalten.'}
         </p>
 
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-xs">

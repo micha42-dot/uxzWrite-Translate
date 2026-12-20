@@ -1,3 +1,4 @@
+import { useHistorySave, type WorkspaceRun } from '../lib/workspaceRun';
 import { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import {
@@ -32,6 +33,7 @@ import type {
 type OutputViewMode = 'diff' | 'clean';
 
 interface TranslateWorkspaceProps {
+  run: WorkspaceRun;
   status: OpenRouterStatus;
   preferences: WritingPreferences;
   sourceText: string;
@@ -71,6 +73,7 @@ const SAMPLE_TRANSLATE_TEXT_EN =
   'Sam Altman, Dario Amodei, and Elon Musk walk into a bar. Sam orders a round for the house and promises the bartender that the next pint will transform all of humanity. Dario spends twenty minutes inspecting the coaster’s safety disclaimers just in case a single sip poses an existential risk. Meanwhile, Elon buys the pub, renames it "X", and fires the tap handle because pouring beer really ought to be done from first principles.';
 
 export function TranslateWorkspace({
+  run,
   status,
   preferences,
   sourceText,
@@ -92,7 +95,9 @@ export function TranslateWorkspace({
   const isEn = uiLang === 'en';
 
   const [outputView, setOutputView] = useState<OutputViewMode>('clean');
-  const [instantMode, setInstantMode] = useState(preferences.settings?.defaultInstantMode ?? true);
+  const { instantMode, setInstantMode, revision, current, setCompleted } = run;
+  const alternativesRequest = useRef(0);
+  const { save, savedFlag, saving, saveFailed } = useHistorySave(run, translatedText);
   const [chunkingEnabled, setChunkingEnabled] = useState(preferences.settings?.defaultChunkingEnabled ?? true);
   const [toneMenuOpen, setToneMenuOpen] = useState(false);
 
@@ -103,7 +108,6 @@ export function TranslateWorkspace({
   const [error, setError] = useState<string | null>(null);
   const [isRateLimitError, setIsRateLimitError] = useState(false);
   const [copied, setCopied] = useState(false);
-  const [savedFlag, setSavedFlag] = useState(false);
   const [exportMenuOpen, setExportMenuOpen] = useState(false);
 
   const [selectedSentence, setSelectedSentence] = useState<{ start: number; end: number; text: string } | null>(null);
@@ -184,6 +188,21 @@ export function TranslateWorkspace({
     return splitIntoSentenceSpans(deferredTranslatedText);
   }, [outputView, deferredTranslatedText, isStreaming]);
 
+  useEffect(() => {
+    return () => {
+      abortRef.current?.abort();
+    };
+  }, [revision]);
+
+  useEffect(() => {
+    if (isStreaming && abortRef.current?.signal.aborted) handleStop();
+  }, [revision]);
+
+  useEffect(() => {
+    alternativesRequest.current++;
+    setSelectedSentence(null);
+  }, [revision, translatedText]);
+
   const runTranslate = useCallback(
     async (textToProcess: string, sLang: SourceLanguageId, tLang: TargetLanguageId, tTone: TranslationTone) => {
       const trimmed = textToProcess.trim();
@@ -203,6 +222,7 @@ export function TranslateWorkspace({
       const signature = `${sLang}|${tLang}|${tTone}|${status.model}|${preferencesSignature}|${textToProcess}`;
       lastSignatureRef.current = signature;
 
+      setCompleted(undefined);
       setIsStreaming(true);
       setActiveRunModel(status.model);
       setChunkProgress(null);
@@ -229,8 +249,7 @@ export function TranslateWorkspace({
             for (let i = 0; i < chunks.length; i++) {
               const part = outputs[i];
               if (!part) continue;
-              combined += part;
-              if (i < chunks.length - 1) combined += chunks[i].separatorAfter;
+              combined += part + chunks[i].separatorAfter;
             }
             return combined;
           };
@@ -275,6 +294,7 @@ export function TranslateWorkspace({
                   onChangeTranslatedText(assemble());
                 },
               });
+              if (controller.signal.aborted) return;
               if (!res.ok) {
                 chunkErr = res.error;
                 chunkIsRateLimit = Boolean(res.isRateLimit);
@@ -288,7 +308,10 @@ export function TranslateWorkspace({
             }
           };
 
-          await Promise.all(Array.from({ length: workers }, () => worker()));
+          await Promise.all(Array.from({ length: workers }, () => worker().catch(error => {
+            if (!chunkErr) throw error;
+          })));
+          if (abortRef.current !== controller) return;
 
           if (chunkErr) {
             setError(chunkErr);
@@ -359,12 +382,16 @@ export function TranslateWorkspace({
             },
           });
 
-          if (reviewRes.ok && reviewRes.text.trim().length > 0) {
+          if (!reviewRes.ok) throw new Error(reviewRes.error);
+          if (reviewRes.text.trim().length > 0) {
             finalTranslation = reviewRes.text;
             onChangeTranslatedText(finalTranslation);
           }
         }
 
+        if (controller.signal.aborted) return;
+        onChangeTranslatedText(finalTranslation);
+        if (finalTranslation.trim()) setCompleted(revision);
         setRateLimitNotice(null);
         setIsStreaming(false);
         setActiveRunModel(null);
@@ -390,6 +417,8 @@ export function TranslateWorkspace({
       status.model,
       status.dualReviewEnabled,
       status.secondaryModel,
+      revision,
+      setCompleted,
       chunkingEnabled,
       preferences,
       preferencesSignature,
@@ -533,7 +562,8 @@ export function TranslateWorkspace({
 
   async function handleSave() {
     if (!sourceText.trim() || !translatedText.trim()) return;
-    await onSaveHistory({
+    if (isStreaming) return;
+    await save(() => onSaveHistory({
       sourceText,
       refinedText: translatedText,
       sourceLang,
@@ -543,13 +573,12 @@ export function TranslateWorkspace({
       style: 'ausgewogen',
       model: status.model,
       changes: [],
-    });
-    setSavedFlag(true);
-    setTimeout(() => setSavedFlag(false), 1800);
+    }));
   }
 
   async function handleSelectSentence(span: SentenceSpan) {
     if (isStreaming || !status.configured) return;
+    const request = ++alternativesRequest.current;
     setSelectedSentence(span);
     setAlternatives([]);
     setAlternativesError(null);
@@ -567,19 +596,21 @@ export function TranslateWorkspace({
         targetLang,
         preferences,
       });
+      if (request !== alternativesRequest.current) return;
       if (!res.ok) setAlternativesError(res.error);
       else setAlternatives(res.alternatives);
     } catch {
+      if (request !== alternativesRequest.current) return;
       setAlternativesError(
         isEn ? 'Network error while loading alternatives.' : 'Netzwerkfehler beim Laden von Alternativen.'
       );
     } finally {
-      setAlternativesLoading(false);
+      if (request === alternativesRequest.current) setAlternativesLoading(false);
     }
   }
 
   function handleApplyAlternative(replacement: string) {
-    if (!selectedSentence) return;
+    if (!selectedSentence || translatedText.slice(selectedSentence.start, selectedSentence.end) !== selectedSentence.text) return;
     const updated =
       translatedText.slice(0, selectedSentence.start) + replacement + translatedText.slice(selectedSentence.end);
     onChangeTranslatedText(updated);
@@ -697,7 +728,7 @@ export function TranslateWorkspace({
 
           <button
             type="button"
-            onClick={() => setInstantMode((v) => !v)}
+            onClick={() => setInstantMode(!instantMode)}
             aria-pressed={instantMode}
             className={`px-3 py-1.5 text-xs font-medium rounded-md border transition-all duration-150 whitespace-nowrap shrink-0 cursor-pointer ${
               instantMode
@@ -817,6 +848,13 @@ export function TranslateWorkspace({
             />
           </div>
 
+          {translatedText && !isStreaming && (!current || saveFailed) && (
+            <p role="status" className="px-5 py-2 text-xs text-amber-800 dark:text-amber-300">
+              {saveFailed
+                ? (isEn ? 'Save not confirmed. Please retry.' : 'Speichern nicht bestätigt. Bitte erneut versuchen.')
+                : (isEn ? 'Previous or incomplete result. Run again before saving.' : 'Frühere oder unvollständige Fassung. Vor dem Sichern erneut ausführen.')}
+            </p>
+          )}
           <div className="h-11 px-5 border-t border-neutral-200 dark:border-neutral-800 flex items-center justify-between gap-3 text-xs text-neutral-500 dark:text-neutral-400 shrink-0">
             <div className="flex items-center gap-2 tabular-nums">
               <span>
@@ -1096,6 +1134,7 @@ export function TranslateWorkspace({
                 <>
                   <button
                     type="button"
+                    disabled={!current || saving}
                     onClick={handleSave}
                     className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-neutral-600 dark:text-neutral-300 hover:bg-neutral-100 dark:hover:bg-neutral-800 rounded-md transition-colors cursor-pointer"
                   >

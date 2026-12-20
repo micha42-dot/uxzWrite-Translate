@@ -9,6 +9,7 @@ type RecordValue = { claims: ClaimData[]; results: Array<Assessment | null> };
 // Kept inside the chat, never shared across sessions. A checkpoint is disposable.
 export function researchJournal(scope: string, previous?: string) {
   let created = Date.now();
+  let document = '';
   const records = new Map<string, RecordValue>();
   if (previous) {
     try {
@@ -21,20 +22,33 @@ export function researchJournal(scope: string, previous?: string) {
               && r.sources.every(s => typeof s?.snippet === 'string' && /^https?:\/\//i.test(s.url))))) records.set(key, value);
         }
         created = data.created;
+        document = typeof data.document === 'string' ? data.document : '';
       }
     } catch { records.clear(); }
   }
   return {
     records,
+    bindDocument(text: string) {
+      // Only reuse assessments for a verbatim document. When appending new
+      // paragraphs we can retain the extracted claims but must recheck them.
+      if (!document || (document !== text && !text.startsWith(document + '\n'))) {
+        records.clear();
+        created = Date.now();
+      } else if (document !== text) {
+        for (const record of records.values()) record.results = [];
+      }
+      document = text;
+    },
     snapshot() {
       const entries = [];
-      let size = 0;
+      let size = JSON.stringify({ scope, created, document }).length;
+      if (size > 390000) return '';
       for (const pair of records) {
         size += JSON.stringify(pair).length + 1;
         if (size > 390000) break;
         entries.push(pair);
       }
-      return JSON.stringify({ scope, created, records: entries });
+      return JSON.stringify({ scope, created, document, records: entries });
     },
   };
 }

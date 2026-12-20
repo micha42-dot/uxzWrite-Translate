@@ -53,7 +53,7 @@ export function documentHistory(history: ChatMessage[]) {
     }
     const reply = message.versions?.[message.activeVersionIndex ?? message.versions.length - 1] ?? message;
     if (reply.interrupted || partial) continue;
-    const draft = splitCorrectedDraftSection(reply.content);
+    const draft = splitCorrectedDraftSection(reply.content, reply.draftOffset);
     const body = draft?.correctedBody;
     if (!body || (current.length > 24 && body.length < current.length * 0.6)) continue;
     if (draft.analysis && (!findings || reply.sources?.length || /^## (Faktencheck|Fact check)/i.test(draft.analysis))) {
@@ -90,7 +90,7 @@ export function correctionInput(message: ChatMessage, history: ChatMessage[]) {
   return { text, instruction: ownFiles ? message.content : request.instruction };
 }
 
-export interface Section { id: number; text: string; after: string }
+export interface Section { id: number; text: string; after: string; splitQuote?: boolean }
 
 // Keep separators outside the model output so paragraph boundaries survive unchanged.
 export function correctionSections(text: string): { prefix: string; sections: Section[] } {
@@ -115,6 +115,21 @@ export function correctionSections(text: string): { prefix: string; sections: Se
       const body = remaining.slice(0, end).trimEnd();
       sections.push({ id: sections.length + 1, text: body, after: '' });
       remaining = remaining.slice(body.length);
+    }
+  }
+  // Protect both halves (and any interior sections) of a quotation that was
+  // divided by a paragraph break or the request size limit.
+  let index = 0, offset = prefix.length;
+  for (const match of text.matchAll(/„[^“”]+[“”]|“[^”]+”|"[^"]+"|»[^«]+«|«[^»]+»/g)) {
+    const end = match.index + match[0].length;
+    while (index < sections.length && offset + sections[index].text.length <= match.index) {
+      offset += sections[index].text.length + sections[index].after.length;
+      index++;
+    }
+    if (index >= sections.length || end <= offset + sections[index].text.length) continue;
+    for (let i = index, pos = offset; i < sections.length && pos < end; i++) {
+      sections[i].splitQuote = true;
+      pos += sections[i].text.length + sections[i].after.length;
     }
   }
   return { prefix, sections };
@@ -184,7 +199,7 @@ export async function correctDocument(text: string, signal: AbortSignal,
       for (const s of pending) {
         const matches = rows.filter(row => row?.id === s.id);
         const result = matches.length === 1 && typeof matches[0].text === 'string' ? matches[0].text.trim() : '';
-        const issue = correctionIssue(s.text, result) ||
+        const issue = (sections[s.id - 1].splitQuote && result !== s.text ? 'quotation' : '') || correctionIssue(s.text, result) ||
           (protectedTerms?.some(term => s.text.includes(term) && !result.includes(term)) ? 'fact' : '');
         if (issue) issues.set(s.id, issue);
         else if (verify && result !== s.text) changed.push({ id: s.id, before: s.text, after: result });

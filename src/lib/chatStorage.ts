@@ -50,6 +50,17 @@ async function writeChat(operation: (store: IDBObjectStore) => void): Promise<vo
   } finally { db.close(); }
 }
 
-export const idbSaveChatSession = (session: ChatSession) => writeChat(store => store.put(session));
+export async function idbSaveChatSession(session: ChatSession, expected?: string) {
+  let saved = false;
+  await writeChat(store => {
+    const read = store.get(session.id);
+    read.onsuccess = () => {
+      if (read.result?.updatedAt !== expected) return;
+      store.put(session);
+      saved = true;
+    };
+  });
+  return saved;
+}
 export const idbDeleteChatSession = (id: string) => writeChat(store => store.delete(id));
 export const idbClearChatSessions = () => writeChat(store => store.clear());

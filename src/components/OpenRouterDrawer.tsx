@@ -47,6 +47,7 @@ interface OpenRouterDrawerProps {
   onRequestUnlock: (model?: OpenRouterModel, slot?: 'primary' | 'secondary') => void;
   onLockPaid: () => Promise<void>;
   onClearAllData?: () => Promise<void>;
+  onResetPersonalAccount: () => Promise<string[]>;
 }
 
 export function OpenRouterDrawer({
@@ -63,6 +64,7 @@ export function OpenRouterDrawer({
   onRequestUnlock,
   onLockPaid,
   onClearAllData,
+  onResetPersonalAccount,
 }: OpenRouterDrawerProps) {
   const { uiLang } = useUiLang();
   const isEn = uiLang === 'en';
@@ -100,6 +102,11 @@ export function OpenRouterDrawer({
   const [savingDual, setSavingDual] = useState(false);
   const [savingZdr, setSavingZdr] = useState(false);
   const [confirmClearAll, setConfirmClearAll] = useState(false);
+  const [resetError, setResetError] = useState('');
+  useEffect(() => {
+    setConfirmClearAll(false);
+    setResetError('');
+  }, [open, isSupabaseMode]);
   const [clearingAll, setClearingAll] = useState(false);
 
   const [activeDrawerTab, setActiveDrawerTab] = useState<DrawerTab>(initialTab);
@@ -363,9 +370,16 @@ export function OpenRouterDrawer({
 
   async function handleClearEverything() {
     setClearingAll(true);
-    setError(null);
+    setResetError('');
+    setSavedNotice(null);
     try {
-      if (onClearAllData) {
+      if (isSupabaseMode) {
+        const failed = await onResetPersonalAccount();
+        if (failed.length) {
+          setResetError((isEn ? 'Reset not confirmed for ' : 'Zurücksetzen nicht bestätigt für ') + failed.join(', '));
+          return;
+        }
+      } else if (onClearAllData) {
         await onClearAllData();
       } else {
         const reset = await clearAllLocalData();
@@ -373,9 +387,12 @@ export function OpenRouterDrawer({
       }
       setApiKeyInput('');
       setConfirmClearAll(false);
-      await onRefreshModels?.('openrouter');
-      setSavedNotice(isEn ? 'All local data deleted' : 'Alle lokalen Daten gelöscht');
+      setSavedNotice(isSupabaseMode
+        ? (isEn ? 'Personal account data reset' : 'Persönliche Kontodaten zurückgesetzt')
+        : (isEn ? 'Local data deleted' : 'Lokale Daten gelöscht'));
       setTimeout(() => setSavedNotice(null), 2500);
+    } catch {
+      setResetError(isEn ? 'Reset incomplete. Please retry.' : 'Zurücksetzen unvollständig. Bitte erneut versuchen.');
     } finally {
       setClearingAll(false);
     }
@@ -1578,13 +1595,14 @@ export function OpenRouterDrawer({
               <p className="text-xs text-neutral-500 dark:text-neutral-400 leading-relaxed">
                 {isSupabaseMode
                   ? isEn
-                    ? 'Deletes your personal glossary, rules, saved history, and chat sessions from Supabase. Shared Team Vault API keys stay untouched.'
-                    : 'Löscht dein persönliches Wörterbuch, deine Regeln, gespeicherte Verläufe und Chats aus Supabase. Team-Vault-API-Keys bleiben unberührt.'
+                    ? 'Resets your personal glossary, rules and preferences and deletes saved history and chats from Supabase. Shared team keys stay untouched.'
+                    : 'Setzt dein persönliches Wörterbuch, deine Regeln und Einstellungen zurück und löscht Verlauf und Chats aus Supabase. Gemeinsame API-Schlüssel bleiben erhalten.'
                   : isEn
-                    ? 'Completely removes all API keys, provider settings, model selections, glossary, rules, options, history, and UI preferences from this browser.'
-                    : 'Entfernt alle API-Keys, Provider-Einstellungen, Modellwahl, Wörterbuch, Regeln, Optionen, Verlauf sowie Design-Präferenz vollständig aus diesem Browser.'}
+                    ? 'Clears local üxz settings, keys, drafts and history in this browser. Server data and cookies remain intact.'
+                    : 'Entfernt lokal gespeicherte üxz-Einstellungen, Schlüssel, Entwürfe und Verläufe in diesem Browser. Serverdaten und Cookies bleiben erhalten.'}
               </p>
             </div>
+            {resetError && <p role="alert" className="text-sm text-rose-600">{resetError}</p>}
             {confirmClearAll ? (
               <div className="flex flex-wrap items-center gap-2 pt-1">
                 <button
@@ -1598,9 +1616,9 @@ export function OpenRouterDrawer({
                     ? isEn
                       ? 'Deleting…'
                       : 'Löscht…'
-                    : isEn
-                      ? 'Really delete everything'
-                      : 'Wirklich alles löschen'}
+                    : isSupabaseMode
+                      ? (isEn ? 'Confirm personal account reset' : 'Persönlichen Kontoreset bestätigen')
+                      : (isEn ? 'Confirm local deletion' : 'Lokales Löschen bestätigen')}
                 </button>
                 <button
                   type="button"
@@ -1618,7 +1636,9 @@ export function OpenRouterDrawer({
                 className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md border border-rose-300 dark:border-rose-900/70 text-rose-700 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/40 transition-colors cursor-pointer"
               >
                 <Trash2 className="w-3.5 h-3.5" />
-                {isEn ? 'Delete all data' : 'Alle Daten löschen'}
+                {isSupabaseMode
+                  ? (isEn ? 'Reset personal account data' : 'Persönliche Kontodaten zurücksetzen')
+                  : (isEn ? 'Delete local data' : 'Lokale Daten löschen')}
               </button>
             )}
           </section>

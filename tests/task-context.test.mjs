@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { startsTask, taskHistory } from '../src/lib/taskContext.ts';
-import { modelHistory, researchContext } from '../src/lib/chatContext.ts';
+import { conversationTasks, referencedTasks, startsTask, taskHistory, taskTitle } from '../src/lib/taskContext.ts';
+import { followUpSources, modelHistory, parseSearchPlan, researchContext } from '../src/lib/chatContext.ts';
 import { correctionInput, documentHistory } from '../src/lib/fullCorrection.ts';
 
 const user = (content, extra = {}) => ({ role: 'user', content, ...extra });
@@ -14,6 +14,74 @@ const gpu = [
 const cars = 'München fördert E-Autos.';
 const check = user('Faktencheck: ' + cars);
 const followUp = user('Stimmt das so?');
+
+const mixed = [
+  ...gpu.map((message, index) => ({...message, id: 'chip' + index})),
+  {...check, id: 'car', taskStart: true},
+  { role: 'assistant', id: 'reply', content: '## Korrigierte Fassung\n' + cars,
+    sources: [{ title: 'Rathaus', url: 'https://example.org/cars', snippet: 'E-Autos' }] },
+];
+
+test('returning to an article restores its draft, sources and decisions without intervening topics', () => {
+  const resume = user('Zurück zum Artikel über Nvidia: Korrigiere den ganzen Text.', { id: 'back' });
+  assert.equal(correctionInput(resume, mixed).text, 'Nvidia produziert Grafikchips.');
+  const stored = JSON.parse(JSON.stringify([...mixed, { ...resume, resumeTaskId: 'chip0', taskStart: false },
+    { role: 'assistant', id: 'style', content: 'Welche Formulierung?' }]));
+  for (const context of [researchContext(stored, followUp), JSON.stringify(modelHistory(stored, followUp, ''))]) {
+    assert.match(context, /Nvidia/);
+    assert.match(context, /US-Zahlen/);
+    assert.doesNotMatch(context, /E-Autos|Rathaus|München/);
+  }
+  assert.equal(followUpSources(stored, followUp)[0].title, 'Chipbericht');
+  assert.equal(followUpSources(stored, followUp)[0].reused, true);
+  assert.equal(stored[1].sources[0].reused, undefined);
+  assert.equal(correctionInput(user('Korrigiere den Originaltext.', {resumeTaskId:'car'}), stored).text, cars);
+  assert.deepEqual(taskHistory(stored, user('Weiter', {resumeTaskId:'missing'})), []);
+  assert.equal(stored.length, 7);
+});
+
+test('alternating tasks remain disjoint, including subsequent implicit follow-ups and branches', () => {
+  const turns = [...mixed];
+  for (let i = 0; i < 10; i++) {
+    const root = i % 2 ? 'car' : 'chip0';
+    turns.push(user('Weiter.', { id: 'turn' + i, resumeTaskId: root, taskStart: false }),
+      { role: 'assistant', id: 'a' + i, content: 'Detail zu ' + root });
+  }
+  const { groups, active } = conversationTasks(turns);
+  assert.equal(groups.size, 2);
+  assert.equal(taskTitle(active), cars);
+  assert.equal(active.length, 12);
+  assert.equal(taskHistory(turns.slice(0, -2))[0].id, 'chip0');
+  assertIsolated(turns, followUp);
+  assert.equal(followUpSources(turns, followUp)[0].title, 'Rathaus');
+  assert.equal(followUpSources(turns, { ...followUp, taskStart: true }), undefined);
+});
+
+test('ambiguous and missing references never guess. The explicit choice wins', () => {
+  const history = [...mixed, user('Faktencheck: Nvidia plant neue Server.', {id: 'server', taskStart:true})];
+  const { groups } = conversationTasks(history);
+  assert.deepEqual(referencedTasks(groups, 'Zurück zu Nvidia'), ['chip0','server']);
+  assert.deepEqual(referencedTasks(groups, 'Zurück zu Nvidia, stimmt das so?'), ['chip0','server']);
+  assert.equal(referencedTasks(groups, 'Zurück zur vorherigen Fassung'), null);
+  assert.deepEqual(referencedTasks(groups, 'Back to Nvidia Server: Is that true?'), ['server']);
+  assert.deepEqual(referencedTasks(groups, 'Zurück zu E-Autos'), ['car']);
+  assert.deepEqual(referencedTasks(groups, 'Zurück zu Adidas'), []);
+  assert.deepEqual(taskHistory(history, user('Zurück zu Nvidia')), []);
+  assert.equal(taskHistory(history, user('Zurück zu Nvidia', {resumeTaskId:'chip0'}))[0].id, 'chip0');
+  assert.equal(taskHistory(history, user('Zurück zu Nvidia', {taskStart:false}))[0].id, 'server');
+  assert.deepEqual(taskHistory(history, user('Zurück zu Nvidia', {taskStart:true})), []);
+});
+
+test('conversational revision and confirmation prompts stay on topic and out of literal searches', () => {
+  for (const q of ['Klingt noch zu sehr nach KI.', 'Das geht doch sicher noch besser!', 'Etwas sachlicher bitte.']) {
+    assert.equal(startsTask(gpu, user(q)), false, q);
+  }
+  for (const q of ['Kannst du das bitte nochmal überprüfen?', 'Passt das jetzt so?', 'Kann ich das so veröffentlichen?',
+    'Zurück zu Nvidia: Stimmt das so?', 'Could you check that again?']) {
+    assert.deepEqual(parseSearchPlan([q]), [], q);
+  }
+  assert.deepEqual(parseSearchPlan(['Nvidia Umsatz 2025']), ['Nvidia Umsatz 2025']);
+});
 
 function assertIsolated(history, latest) {
   for (const context of [researchContext(history, latest), JSON.stringify(modelHistory(history, latest, ''))]) {

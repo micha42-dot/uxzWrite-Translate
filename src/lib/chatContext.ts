@@ -88,6 +88,21 @@ export function sourceNotes(sources: ChatSearchSource[]): string {
   return sources.map((s, i) => `[${i + 1}] ${s.title} (${s.url})\n${s.snippet}`).join('\n');
 }
 
+// Keep source numbering from a single completed answer. A stylistic revision
+// or a local topic switch may have intervened since the last sourced reply.
+export function followUpSources(history: ChatMessage[], latest: ChatMessage) {
+  if (!isBareFollowUp(latest.content) || latest.attachments?.length) return;
+  for (const msg of taskHistory(history, latest).reverse()) {
+    if (msg.role === 'user') {
+      if (msg.documentRole === 'source' || msg.documentRole === 'saved' || msg.attachments?.length) break;
+      continue;
+    }
+    const reply = msg.versions?.[msg.activeVersionIndex ?? msg.versions.length - 1] ?? msg;
+    if (reply.interrupted) break;
+    if (reply.sources?.length) return reply.sources.map(source => ({ ...source, reused: true }));
+  }
+}
+
 function documentContext(history: ChatMessage[], latest: ChatMessage, budget: number): string {
   if (latest.attachments?.length || correctionRequest(latest.content)?.pasted) return '';
   const { current, findings, findingSources, decisions, reviewed } = documentHistory(history);

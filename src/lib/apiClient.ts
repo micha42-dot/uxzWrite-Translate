@@ -1,3 +1,4 @@
+import { streamCompletion } from '../../supabase/functions/_shared/streamCompletion.ts';
 import { CHAT_PAGE_SIZE, type ChatCursor } from './chatPages';
 import { CORRECTION_OUTPUT_INSTRUCTION } from './correctedDraft';
 import { searchLangSearch } from '../../supabase/functions/_shared/langSearch.ts';
@@ -226,28 +227,12 @@ function loadInitialHistory(): HistoryEntry[] {
 }
 
 function persistHistorySafely(entries: HistoryEntry[]): HistoryEntry[] {
-  let trimmed = entries.slice(0, MAX_STATIC_HISTORY_ENTRIES);
-  if (typeof window === 'undefined') return trimmed;
-
-  while (trimmed.length > 0) {
-    const serialized = JSON.stringify(trimmed);
-    if (serialized.length <= MAX_STATIC_HISTORY_BYTES && setStoredString(STORAGE_KEY_HISTORY, serialized)) {
-      return trimmed;
-    }
-    if (trimmed.length === 1) {
-      // Strip detailed change hunks from single oversized entry before retrying
-      const slimmed: HistoryEntry = { ...trimmed[0], changes: [] };
-      const slimSerialized = JSON.stringify([slimmed]);
-      if (setStoredString(STORAGE_KEY_HISTORY, slimSerialized)) {
-        return [slimmed];
-      }
-      removeStoredString(STORAGE_KEY_HISTORY);
-      return trimmed;
-    }
-    trimmed = trimmed.slice(0, trimmed.length - 1);
+  const next = entries.slice(0, MAX_STATIC_HISTORY_ENTRIES);
+  const serialized = JSON.stringify(next);
+  if (serialized.length > MAX_STATIC_HISTORY_BYTES || !setStoredString(STORAGE_KEY_HISTORY, serialized)) {
+    throw new Error('Insufficient local history storage');
   }
-  removeStoredString(STORAGE_KEY_HISTORY);
-  return [];
+  return next;
 }
 
 function loadInitialSearchKeys(): Partial<Record<SearchProviderId, string>> {
@@ -1816,6 +1801,7 @@ export async function streamRewriteRequest(params: {
       const deltaBatcher = createDeltaBatcher(params.onDelta, params.signal);
       let buffer = '';
       let accumulated = '';
+      const completion = streamCompletion();
       let streamRateLimitError: string | null = null;
 
       try {
@@ -1823,7 +1809,7 @@ export async function streamRewriteRequest(params: {
           const { done, value } = await reader.read();
           if (done) break;
           buffer += decoder.decode(value, { stream: true });
-          const frames = buffer.split('\n\n');
+          const frames = buffer.split(/\r?\n\r?\n/);
           buffer = frames.pop() ?? '';
 
           let chunkUpdated = false;
@@ -1831,6 +1817,7 @@ export async function streamRewriteRequest(params: {
             const line = frame.trim();
             if (!line.startsWith('data:')) continue;
             const raw = line.slice(5).trim();
+            completion.observe(raw);
             if (!raw) continue;
             try {
               const parsed = JSON.parse(raw) as { delta?: string; error?: string };
@@ -1884,6 +1871,9 @@ export async function streamRewriteRequest(params: {
       }
 
       deltaBatcher.finish(accumulated);
+      if (!completion.complete() || !accumulated.trim()) {
+        return { ok: false, error: isEnglishUi() ? 'Incomplete response. Please retry.' : 'Unvollständige Antwort. Bitte erneut versuchen.' };
+      }
       return { ok: true, text: accumulated };
     }
   }
@@ -2092,6 +2082,7 @@ export async function streamRewriteRequest(params: {
     const deltaBatcher = createDeltaBatcher(params.onDelta, params.signal);
     let buffer = '';
     let accumulated = '';
+    const completion = streamCompletion();
     let streamRateLimitError: string | null = null;
 
     try {
@@ -2107,6 +2098,7 @@ export async function streamRewriteRequest(params: {
           const line = rawLine.trim();
           if (!line || !line.startsWith('data:')) continue;
           const payload = line.slice(5).trim();
+          completion.observe(payload);
           if (payload === '[DONE]') continue;
           try {
             if (def.protocol === 'anthropic') {
@@ -2194,6 +2186,9 @@ export async function streamRewriteRequest(params: {
     }
 
     deltaBatcher.finish(accumulated);
+    if (!completion.complete() || !accumulated.trim()) {
+      return { ok: false, error: isEnglishUi() ? 'Incomplete response. Please retry.' : 'Unvollständige Antwort. Bitte erneut versuchen.' };
+    }
     return { ok: true, text: accumulated };
   }
 
@@ -2431,6 +2426,7 @@ export async function streamChatRequest(params: {
       let buffer = '';
       let accumulated = '';
       let accumulatedReasoning = '';
+      const completion = streamCompletion();
       let streamRateLimitError: string | null = null;
 
       try {
@@ -2438,7 +2434,7 @@ export async function streamChatRequest(params: {
           const { done, value } = await reader.read();
           if (done) break;
           buffer += decoder.decode(value, { stream: true });
-          const frames = buffer.split('\n\n');
+          const frames = buffer.split(/\r?\n\r?\n/);
           buffer = frames.pop() ?? '';
 
           let chunkUpdated = false;
@@ -2447,6 +2443,7 @@ export async function streamChatRequest(params: {
             const line = frame.trim();
             if (!line.startsWith('data:')) continue;
             const raw = line.slice(5).trim();
+            completion.observe(raw);
             if (!raw) continue;
             try {
               const parsed = JSON.parse(raw) as {
@@ -2515,6 +2512,9 @@ export async function streamChatRequest(params: {
 
       reasoningBatcher?.finish(accumulatedReasoning);
       deltaBatcher.finish(accumulated);
+      if (!completion.complete() || !accumulated.trim()) {
+        return { ok: false, error: isEnglishUi() ? 'Incomplete response. Please retry.' : 'Unvollständige Antwort. Bitte erneut versuchen.' };
+      }
       return { ok: true, text: accumulated, reasoning: accumulatedReasoning };
     }
   }
@@ -2676,6 +2676,7 @@ export async function streamChatRequest(params: {
     let accumulatedReasoning = '';
     let insideThinkTag = false;
     let tagCarry = '';
+    const completion = streamCompletion();
     let streamRateLimitError: string | null = null;
 
     const pushContentSplit = (chunk: string): { contentUpdated: boolean; reasoningUpdated: boolean } => {
@@ -2753,6 +2754,7 @@ export async function streamChatRequest(params: {
           const line = rawLine.trim();
           if (!line || !line.startsWith('data:')) continue;
           const payload = line.slice(5).trim();
+          completion.observe(payload);
           if (payload === '[DONE]') continue;
           try {
             if (def.protocol === 'anthropic') {
@@ -2859,6 +2861,9 @@ export async function streamChatRequest(params: {
 
     reasoningBatcher?.finish(accumulatedReasoning);
     deltaBatcher.finish(accumulated);
+    if (!completion.complete() || !accumulated.trim()) {
+      return { ok: false, error: isEnglishUi() ? 'Incomplete response. Please retry.' : 'Unvollständige Antwort. Bitte erneut versuchen.' };
+    }
     return { ok: true, text: accumulated, reasoning: accumulatedReasoning };
   }
 
@@ -3455,14 +3460,14 @@ export async function saveHistoryEntry(payload: {
   style: WritingStyleId;
   model: string;
   changes: ChangeItem[];
-}): Promise<HistoryEntry[]> {
+}, owner: string): Promise<HistoryEntry[]> {
   if (isSupabaseConfigured()) {
     const sb = getSupabaseClient();
-    if (!sb) return [];
+    if (!sb) throw new Error('Supabase unavailable');
     const { data: userRes } = await sb.auth.getUser();
-    if (!userRes.user) return [];
+    if (userRes.user?.id !== owner) throw new Error('Session changed');
     const id = crypto.randomUUID();
-    await sb.from('uxz_history').insert({
+    const { error } = await sb.from('uxz_history').insert({
       id,
       user_id: userRes.user.id,
       source_text: payload.sourceText,
@@ -3475,7 +3480,10 @@ export async function saveHistoryEntry(payload: {
       model: payload.model,
       changes: payload.changes ?? [],
     });
-    return fetchHistoryEntries();
+    if (error) throw new Error(error.message);
+    const entries = await fetchHistoryEntries();
+    if (!entries.some(entry => entry.id === id)) throw new Error('Save not confirmed');
+    return entries;
   }
 
   const hasBackend = await detectBackend();
@@ -3485,15 +3493,20 @@ export async function saveHistoryEntry(payload: {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
     });
-    if (!res.ok) return [];
+    if (!res.ok) throw new Error('HTTP ' + res.status);
     const data = (await res.json()) as { entries?: HistoryEntry[] };
-    return data.entries ?? [];
+    if (!data.entries?.some(entry => entry.sourceText === payload.sourceText && entry.refinedText === payload.refinedText)) {
+      throw new Error('Save not confirmed');
+    }
+    return data.entries;
   }
 
   if (
     memoryHistory.length > 0 &&
     memoryHistory[0].sourceText === payload.sourceText &&
     memoryHistory[0].refinedText === payload.refinedText &&
+    memoryHistory[0].sourceLang === payload.sourceLang &&
+    memoryHistory[0].model === payload.model &&
     memoryHistory[0].style === payload.style &&
     memoryHistory[0].mode === payload.mode &&
     memoryHistory[0].task === payload.task &&
@@ -3514,17 +3527,18 @@ export async function saveHistoryEntry(payload: {
 export async function deleteHistoryEntry(id: string): Promise<HistoryEntry[]> {
   if (isSupabaseConfigured()) {
     const sb = getSupabaseClient();
-    if (!sb) return [];
+    if (!sb) throw new Error('Supabase unavailable');
     const { data: userRes } = await sb.auth.getUser();
-    if (!userRes.user) return [];
-    await sb.from('uxz_history').delete().eq('user_id', userRes.user.id).eq('id', id);
+    if (!userRes.user) throw new Error('Sign-in required');
+    const { error } = await sb.from('uxz_history').delete().eq('user_id', userRes.user.id).eq('id', id);
+    if (error) throw new Error(error.message);
     return fetchHistoryEntries();
   }
 
   const hasBackend = await detectBackend();
   if (hasBackend) {
     const res = await fetch(`./api/history/${encodeURIComponent(id)}`, { method: 'DELETE' });
-    if (!res.ok) return [];
+    if (!res.ok) throw new Error('HTTP ' + res.status);
     const data = (await res.json()) as { entries?: HistoryEntry[] };
     return data.entries ?? [];
   }
@@ -3535,20 +3549,23 @@ export async function deleteHistoryEntry(id: string): Promise<HistoryEntry[]> {
 export async function clearHistoryEntries(): Promise<HistoryEntry[]> {
   if (isSupabaseConfigured()) {
     const sb = getSupabaseClient();
-    if (!sb) return [];
+    if (!sb) throw new Error('Supabase unavailable');
     const { data: userRes } = await sb.auth.getUser();
-    if (!userRes.user) return [];
-    await sb.from('uxz_history').delete().eq('user_id', userRes.user.id);
+    if (!userRes.user) throw new Error('Sign-in required');
+    const { error } = await sb.from('uxz_history').delete().eq('user_id', userRes.user.id);
+    if (error) throw new Error(error.message);
     return [];
   }
 
   const hasBackend = await detectBackend();
   if (hasBackend) {
-    await fetch('./api/history', { method: 'DELETE' });
+    const res = await fetch('./api/history', { method: 'DELETE' });
+    if (!res.ok) throw new Error('HTTP ' + res.status);
     return [];
   }
+  localStorage.removeItem(STORAGE_KEY_HISTORY);
+  sessionStorage.removeItem(STORAGE_KEY_HISTORY);
   memoryHistory = [];
-  removeStoredString(STORAGE_KEY_HISTORY);
   return [];
 }
 
@@ -3673,13 +3690,14 @@ export async function fetchChatSessions(before?: ChatCursor): Promise<ChatSessio
   return idbLoadChatSessions(before);
 }
 
-export async function saveChatSession(session: ChatSession): Promise<void> {
+// false signals a concurrent edit. Never overwrite another writer on retry.
+export async function saveChatSession(session: ChatSession, owner: string, expected?: string): Promise<boolean> {
   if (isSupabaseConfigured()) {
     const sb = getSupabaseClient();
     if (!sb) throw new Error('Supabase unavailable');
     const { data: userRes } = await sb.auth.getUser();
-    if (!userRes.user) throw new Error('Sign-in required');
-    const { error } = await sb.from('uxz_chats').upsert({
+    if (userRes.user?.id !== owner) throw new Error('Session changed');
+    const row = {
       id: session.id,
       user_id: userRes.user.id,
       title: session.title,
@@ -3689,22 +3707,28 @@ export async function saveChatSession(session: ChatSession): Promise<void> {
       messages: session.messages,
       created_at: session.createdAt,
       updated_at: session.updatedAt,
-    });
+    };
+    const query = sb.from('uxz_chats');
+    const { data, error } = await (expected
+      ? query.update(row).eq('id', row.id).eq('user_id', row.user_id).eq('updated_at', expected)
+      : query.insert(row)).select('id');
+    if (error?.code === '23505') return false;
     if (error) throw new Error(error.message);
-    return;
+    return data?.length === 1;
   }
 
   const hasBackend = await detectBackend();
   if (hasBackend) {
     const res = await fetch(`./api/chats/${encodeURIComponent(session.id)}`, {
       method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', 'X-Uxz-Chat-Version': expected ?? 'new' },
       body: JSON.stringify(session),
     });
+    if (res.status === 409) return false;
     if (!res.ok) throw new Error('HTTP ' + res.status);
-    return;
+    return true;
   }
-  return idbSaveChatSession(session);
+  return idbSaveChatSession(session, expected);
 }
 
 export async function deleteChatSession(id: string): Promise<void> {
@@ -3748,6 +3772,34 @@ export async function clearChatSessions(): Promise<ChatSession[]> {
   return [];
 }
 
+function defaultWritingPreferences(): WritingPreferences {
+  return {
+    terms: [],
+    rules: DEFAULT_STARTER_RULES.map((r) => ({ ...r })),
+    settings: {
+      ...DEFAULT_WORKSPACE_SETTINGS,
+      enabledLanguages: [...DEFAULT_WORKSPACE_SETTINGS.enabledLanguages],
+    },
+  };
+}
+
+// Called only from the explicit personal account confirmation in settings.
+export async function resetPersonalAccountData(owner: string) {
+  const sb = getSupabaseClient();
+  if (!sb || !isSupabaseConfigured() || (await sb.auth.getUser()).data.user?.id !== owner) {
+    throw new Error('Session changed');
+  }
+  const prefs = defaultWritingPreferences();
+  const results = await Promise.allSettled([
+    sb.from('uxz_history').delete().eq('user_id', owner),
+    sb.from('uxz_chats').delete().eq('user_id', owner),
+    sb.from('uxz_preferences').upsert({ user_id: owner, ...prefs, updated_at: new Date().toISOString() }),
+  ]);
+  const [history, chats, preferences] = results.map(result => result.status === 'fulfilled' && !result.value.error);
+  if (preferences) memoryPreferences = prefs;
+  return { history, chats, preferences: preferences ? prefs : null };
+}
+
 export async function clearAllLocalData(): Promise<{
   status: OpenRouterStatus;
   preferences: WritingPreferences;
@@ -3770,7 +3822,10 @@ export async function clearAllLocalData(): Promise<{
     STORAGE_KEY_SEARCH_PROVIDER,
     STORAGE_KEY_SEARCH_KEYS,
     STORAGE_KEY_SEARXNG_URL,
-  ].forEach(removeStoredString);
+  ].forEach(key => {
+    localStorage.removeItem(key);
+    sessionStorage.removeItem(key);
+  });
 
   memoryProvider = 'openrouter';
   memoryProviderKeys = {};
@@ -3787,55 +3842,15 @@ export async function clearAllLocalData(): Promise<{
   memorySearchKeys = {};
   memorySearxngUrl = '';
 
-  await idbClearChatSessions().catch(() => []);
+  if (typeof indexedDB !== 'undefined') await idbClearChatSessions();
 
-  const defaultPrefs: WritingPreferences = {
-    terms: [],
-    rules: DEFAULT_STARTER_RULES.map((r) => ({ ...r })),
-    settings: {
-      ...DEFAULT_WORKSPACE_SETTINGS,
-      enabledLanguages: [...DEFAULT_WORKSPACE_SETTINGS.enabledLanguages],
-    },
-  };
+  const defaultPrefs = defaultWritingPreferences();
   memoryPreferences = defaultPrefs;
 
-  if (isSupabaseConfigured()) {
-    await Promise.allSettled([
-      clearHistoryEntries(),
-      clearChatSessions(),
-      saveWritingPreferences(defaultPrefs),
-    ]);
-    const latestStatus = await fetchOpenRouterStatus().catch(() => getStaticStatus());
-    return { status: latestStatus, preferences: defaultPrefs };
+  // Local reset never mutates remote data or provider settings.
+  if (isSupabaseConfigured() || await detectBackend()) {
+    const [status, preferences] = await Promise.all([fetchOpenRouterStatus(), fetchWritingPreferences()]);
+    return { status, preferences };
   }
-
-  const hasBackend = await detectBackend();
-  if (hasBackend) {
-    await Promise.allSettled([
-      fetch('./api/openrouter/config?all=true', { method: 'DELETE' }),
-      fetch('./api/openrouter/config', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          provider: 'openrouter',
-          model: DEFAULT_MODEL,
-          dualReviewEnabled: false,
-          secondaryModel: DEFAULT_MODEL,
-          enforceZdr: false,
-        }),
-      }),
-      fetch('./api/openrouter/lock-paid', { method: 'POST' }),
-      fetch('./api/history', { method: 'DELETE' }),
-      fetch('./api/chats', { method: 'DELETE' }),
-      fetch('./api/preferences', {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(defaultPrefs),
-      }),
-    ]);
-    const latestStatus = await fetchOpenRouterStatus().catch(() => getStaticStatus());
-    return { status: latestStatus, preferences: defaultPrefs };
-  }
-
   return { status: getStaticStatus(), preferences: defaultPrefs };
 }

@@ -1,3 +1,4 @@
+import { streamCompletion } from '../_shared/streamCompletion.ts';
 // Supabase Edge Function: uxz-proxy
 // Serves authenticated users on Cloudflare Pages / static deployments with:
 // - JWT + approval verification via Supabase Auth & uxz_profiles
@@ -970,10 +971,11 @@ Deno.serve(async (req: Request) => {
         async start(controller) {
           const reader = upstream.body?.getReader();
           if (!reader) {
-            controller.enqueue(encoder.encode(`data: ${JSON.stringify({ done: true, model })}\n\n`));
+            controller.enqueue(encoder.encode(`data: ${JSON.stringify({ error: 'Missing response stream' })}\n\n`));
             controller.close();
             return;
           }
+          const completion = streamCompletion();
           let buf = '';
           let inThink = false;
           let tagCarry = '';
@@ -1033,6 +1035,7 @@ Deno.serve(async (req: Request) => {
                 const trimmed = line.trim();
                 if (!trimmed.startsWith('data:')) continue;
                 const dataStr = trimmed.slice(5).trim();
+                completion.observe(dataStr);
                 if (!dataStr || dataStr === '[DONE]') continue;
                 try {
                   const ev = JSON.parse(dataStr) as Record<string, unknown>;
@@ -1069,7 +1072,7 @@ Deno.serve(async (req: Request) => {
               const key = inThink ? 'reasoningDelta' : 'delta';
               controller.enqueue(encoder.encode(`data: ${JSON.stringify({ [key]: tagCarry })}\n\n`));
             }
-            controller.enqueue(encoder.encode(`data: ${JSON.stringify({ done: true, model })}\n\n`));
+            controller.enqueue(encoder.encode(`data: ${JSON.stringify(completion.complete() ? { done: true, model } : { error: 'Incomplete response' })}\n\n`));
             controller.close();
           } catch (err) {
             controller.enqueue(

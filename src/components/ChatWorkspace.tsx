@@ -2,10 +2,11 @@ import { CHAT_PAGE_SIZE, compareChats, type ChatCursor } from '../lib/chatPages'
 import { correctDocument, correctionInput, correctionRequest, documentHistory, documentRole, isFactCheck, parseBatch, SECTION_PROMPT } from '../lib/fullCorrection';
 import { EditorialMemory, useEditorialMemory } from './EditorialMemory';
 import { estimateResearch, researchJournal, VERIFY_MEANING, type ResearchMode } from '../lib/research';
-import { startsTask, taskHistory, type TaskChoice } from '../lib/taskContext';
+import { conversationTasks, referencedTasks, startsTask, taskHistory, taskTitle, type TaskChoice } from '../lib/taskContext';
+import { taskReference } from '../lib/documentRequest';
 import { checkFacts } from '../lib/factCheck';
 import { splitCorrectedDraftSection } from '../lib/correctedDraft';
-import { DEFAULT_CHAT_PROMPT, documentExcerpt, documentRanges, factCheckPrompt, forkChat, isBareFollowUp, modelHistory, researchContext, sourceNotes } from '../lib/chatContext';
+import { DEFAULT_CHAT_PROMPT, documentExcerpt, documentRanges, factCheckPrompt, followUpSources, forkChat, modelHistory, researchContext, sourceNotes } from '../lib/chatContext';
 import { ChatDraftPanel, type DraftSuggestion } from './ChatDraftPanel';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
@@ -118,6 +119,7 @@ function getSpeechRecognitionCtor(): SpeechRecognitionCtor | null {
 }
 
 function getEffectiveAssistantState(msg: ChatMessage): {
+  draftOffset?: number;
   content: string;
   reasoning?: string;
   model?: string;
@@ -134,6 +136,7 @@ function getEffectiveAssistantState(msg: ChatMessage): {
       reasoning: v.reasoning,
       model: v.model ?? msg.model,
       sources: v.sources,
+      draftOffset: v.draftOffset,
       interrupted: v.interrupted,
       versionIndex: idx,
       versionCount: msg.versions.length,
@@ -144,6 +147,7 @@ function getEffectiveAssistantState(msg: ChatMessage): {
     reasoning: msg.reasoning,
     model: msg.model,
     sources: msg.sources,
+    draftOffset: msg.draftOffset,
     interrupted: msg.interrupted,
     versionIndex: 0,
     versionCount: 1,
@@ -190,6 +194,17 @@ export function ChatWorkspace({
 
   const [sessions, renderSessions] = useState<ChatSession[]>([]);
   const sessionList = useRef<ChatSession[]>([]);
+  const persisted = useRef(new Map<string, { local: ChatSession; version: string }>());
+  const channel = useRef<BroadcastChannel | null>(null);
+  const disposed = useRef(false);
+
+  function rememberLoaded(rows: ChatSession[]) {
+    for (const row of rows) {
+      if (!sessionList.current.some(s => s.id === row.id)) {
+        persisted.current.set(row.id, { local: row, version: row.updatedAt });
+      }
+    }
+  }
   const unsentChats = useRef(new Set<string>());
   const startedComposing = useRef(false);
   const setSessions = useCallback((update: ChatSession[] | ((list: ChatSession[]) => ChatSession[])) => {
@@ -236,7 +251,7 @@ export function ChatWorkspace({
     prevSearchConfiguredRef.current = isNowConfigured;
   }, [searchReady]);
 
-  type Composer = { task?: TaskChoice; text: string; files: ChatAttachment[]; reading: number };
+  type Composer = { task?: TaskChoice | `resume:${string}`; text: string; files: ChatAttachment[]; reading: number };
   const [composers, setComposers] = useState<Record<string, Composer>>({});
   const [dragOver, setDragOver] = useState(false);
 
@@ -271,7 +286,9 @@ export function ChatWorkspace({
   }, [sessions, activeSessionId, draftSession]);
 
   const key = activeSession.id;
-  const currentTask = useMemo(() => taskHistory(activeSession.messages), [activeSession.messages]);
+  const { groups: tasks, active: currentTask } = useMemo(() => conversationTasks(activeSession.messages), [activeSession.messages]);
+  const titles = useMemo(() => new Map([...tasks].map(([id, messages], i) =>
+    [id, (i + 1) + ' · ' + taskTitle(messages)])), [tasks]);
   const documentState = useMemo(() => documentHistory(currentTask), [currentTask]);
   const empty: Composer = { text: '', files: [], reading: 0 };
   const { task = 'auto', text: inputText, files: pendingAttachments, reading } = composers[key] ?? empty;
@@ -359,6 +376,7 @@ export function ChatWorkspace({
       .then((loaded) => {
         if (!active) return;
         setOlderCursor(loaded.length === CHAT_PAGE_SIZE ? loaded.at(-1)! : null);
+        rememberLoaded(loaded);
         const hadSessions = sessionList.current.length > 0;
         setSessions(list => [...list, ...loaded.filter(row => !list.some(s => s.id === row.id))].sort(compareChats));
         if (!hadSessions && !startedComposing.current && loaded.length > 0) {
@@ -376,7 +394,9 @@ export function ChatWorkspace({
 
   // Stop speech synthesis & streaming on unmount
   useEffect(() => {
+    disposed.current = false;
     return () => {
+      disposed.current = true;
       abortRef.current?.abort();
       recognitionRef.current?.stop();
       if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
@@ -462,12 +482,55 @@ export function ChatWorkspace({
   const pendingWrite = useRef(Promise.resolve());
   const writeSession = useCallback((session: ChatSession) => {
     pendingWrite.current = pendingWrite.current.then(async () => {
-      await saveChatSession(session);
+      if (disposed.current) return;
+      const expected = persisted.current.get(session.id)?.version;
+      const updatedAt = expected && Date.parse(session.updatedAt) <= Date.parse(expected)
+        ? new Date(Date.parse(expected) + 1).toISOString() : session.updatedAt;
+      const saved = await saveChatSession({ ...session, updatedAt }, account, expected);
+      const last = session.messages.at(-1);
+      const pending = last?.role === 'assistant' && !last.content && !last.interrupted;
+      if (saved) {
+        persisted.current.set(session.id, { local: session, version: updatedAt });
+        if (!pending && sessionList.current.includes(session)) channel.current?.postMessage(session.id);
+        return;
+      }
+
+      // Streaming checkpoints and placeholders are followed by a final snapshot.
+      // Fork only that snapshot so the in-flight response keeps its original target.
+      if (disposed.current || pending || !sessionList.current.includes(session)) return;
+      const branch = forkChat(session, isEn);
+      if (!await saveChatSession(branch, account)) throw new Error('Conflict saving branch');
+      persisted.current.set(branch.id, { local: branch, version: branch.updatedAt });
+      if (sessionList.current.includes(session)) {
+        setSessions(list => [branch, ...list.filter(row => row.id !== session.id)]);
+        setActiveSessionId(id => id === session.id ? branch.id : id);
+        setChatError(isEn ? 'Concurrent edit. Your version was saved as a branch. Reload to see both.'
+          : 'Parallel bearbeitet. Deine Fassung wurde als Zweig gesichert. Nach dem Neuladen siehst du beide.');
+      }
     }).catch(() => {
       setChatError(isEn ? 'This conversation could not be saved.' : 'Dieses Gespräch konnte nicht gespeichert werden.');
     });
     return pendingWrite.current;
-  }, [isEn]);
+  }, [account, isEn, setSessions]);
+
+  // Broadcast only the id. Read through the authenticated storage adapter, and
+  // never replace local edits or a streaming response with a remote snapshot.
+  useEffect(() => {
+    if (typeof BroadcastChannel === 'undefined') return;
+    const bus = new BroadcastChannel('uxz-chats-' + account);
+    channel.current = bus;
+    bus.onmessage = async ({ data: id }) => {
+      const known = persisted.current.get(id);
+      if (!known || !sessionList.current.includes(known.local)) return;
+      const page = await fetchChatSessions().catch(() => []);
+      const latest = page.find(row => row.id === id);
+      if (channel.current !== bus || !latest || !sessionList.current.includes(known.local)
+        || Date.parse(latest.updatedAt) <= Date.parse(known.version)) return;
+      persisted.current.set(id, { local: latest, version: latest.updatedAt });
+      setSessions(list => list.map(row => row.id === id ? latest : row).sort(compareChats));
+    };
+    return () => { channel.current = null; bus.close(); };
+  }, [account, setSessions]);
 
   const persistSessionState = useCallback((nextSession: ChatSession) => {
     setSessions((prev) => {
@@ -533,6 +596,7 @@ export function ChatWorkspace({
     try {
       const page = await fetchChatSessions(olderCursor);
       if (revision !== historyRevision.current) return;
+      rememberLoaded(page);
       setSessions(list => [...list, ...page.filter(row => !list.some(s => s.id === row.id))].sort(compareChats));
       setOlderCursor(page.length === CHAT_PAGE_SIZE ? page.at(-1)! : null);
     } catch (error) { setChatError(String(error)); }
@@ -548,6 +612,7 @@ export function ChatWorkspace({
     if (!unsentChats.current.delete(id)) {
       try { await deleteChatSession(id); } catch (error) { setChatError(String(error)); return; }
     }
+    persisted.current.delete(id);
     clearComposer(id);
     historyRevision.current++;
     const updated = sessionList.current.filter(s => s.id !== id);
@@ -565,6 +630,7 @@ export function ChatWorkspace({
     setSessions([]);
     setComposers({});
     unsentChats.current.clear();
+    persisted.current.clear();
     setActiveSessionId('');
     setDraftSession(createEmptySession(isEn ? 'New Chat' : 'Neuer Chat'));
     setConfirmDeleteId(null);
@@ -644,6 +710,8 @@ export function ChatWorkspace({
       return;
     }
     const previousTurns = taskHistory(baseSession.messages.slice(0, actualUserIdx), latestUserMsg);
+    const reference = taskReference(latestUserMsg.content);
+    const instruction = reference?.instruction || latestUserMsg.content;
     const previousResearch = [...previousTurns].reverse().find(m => m.researchCache);
     const priorDocument = documentHistory(previousTurns);
     const presetCheck = baseSession.systemPrompt === factCheckPrompt(isEn)
@@ -673,15 +741,27 @@ export function ChatWorkspace({
       if (!checkpoint) setSessions(list => list.map(s => s.id === snapshot.id ? snapshot : s));
       if (persist) return writeSession(snapshot);
     }
-    const saveInterrupted = () => { void updateReply({ interrupted: true }, true); };
+    const saveInterrupted = () => { if (!disposed.current) void updateReply({ interrupted: true }, true); };
     controller.signal.addEventListener('abort', saveInterrupted, { once: true });
     try {
+      if (reference && !reference.instruction && latestUserMsg.resumeTaskId && !latestUserMsg.attachments?.length) {
+        await updateReply({ content: (isEn ? 'Back to “' : 'Zurück bei „') + taskTitle(previousTurns) + (isEn ? '”.' : '“.') }, true);
+        return;
+      }
+      if (!full && !editTarget && !latestUserMsg.attachments?.length && !latestUserMsg.draftContext
+        && correctionRequest(latestUserMsg.content)
+        && /\b(?:artikel|text|beitrag|entwurf|article|draft)\s+(?:über|zu[mr]?|about|on)\s+/i.test(latestUserMsg.content)) {
+        await updateReply({ content: isEn
+          ? 'Please paste the article or attach the draft you want me to check.'
+          : 'Bitte füge den gemeinten Artikel hier ein oder hänge ihn als Datei an. Dann prüfe ich genau diese Fassung.' }, true);
+        return;
+      }
       const factCheck = full && isFactCheck(full.instruction);
       const needsResearch = !full || (!factCheck && /(?:recherch|beleg|verifi|research|sources)/i.test(full.instruction));
       if (webSearchActive && needsResearch && !editTarget && latestUserMsg.content.trim()) {
         setSearchingWeb(true);
         const queries = await planChatSearch({
-          text: latestUserMsg.content,
+          text: instruction,
           context: researchContext(previousTurns, latestUserMsg),
           model: status.model,
           signal: controller.signal,
@@ -709,14 +789,9 @@ export function ChatWorkspace({
         setSearchingWeb(false);
       }
 
-      const previousReply = previousTurns.at(-1);
-      if (!searchQueryUsed && previousReply?.role === 'assistant' && isBareFollowUp(latestUserMsg.content)) {
-        liveSources = getEffectiveAssistantState(previousReply).sources;
-      } else if (!searchQueryUsed && previousReply?.documentRole === 'decision' && isBareFollowUp(latestUserMsg.content)) {
-        liveSources = priorDocument.findingSources;
-      }
+      if (!searchQueryUsed) liveSources = followUpSources(previousTurns, latestUserMsg);
       const evidence = liveSources?.length
-        ? (searchQueryUsed ? 'New search results:' : 'Evidence from the previous answer. No fresh search:') + '\n' + documentExcerpt(sourceNotes(liveSources), latestUserMsg.content, 9000)
+        ? (searchQueryUsed ? 'New search results:' : 'Earlier evidence for this task. No fresh search. Check applicability to the latest revision:') + '\n' + documentExcerpt(sourceNotes(liveSources), instruction, 9000)
         : searchFailed ? 'The search failed. Explain which claims remain unresolved using the evidence already in the conversation.'
         : searchQueryUsed ? 'This search returned no sources.' : '';
 
@@ -784,7 +859,8 @@ export function ChatWorkspace({
         controller.signal.throwIfAborted();
         controller.signal.removeEventListener('abort', saveInterrupted);
         const heading = isEn ? '## Corrected Draft' : '## Korrigierte Fassung';
-        await updateReply({ content: [...notes, heading + '\n' + correctedText].join('\n\n') }, true);
+        const intro = [...notes, heading].join('\n\n') + '\n';
+        await updateReply({ content: intro + correctedText, draftOffset: intro.length }, true);
         return;
       }
       if (liveSources) updateReply({});
@@ -842,7 +918,7 @@ export function ChatWorkspace({
 
   async function handleSendMessage() {
     const rawText = inputText.trim();
-    if ((!rawText && pendingAttachments.length === 0) || isStreaming || reading) return;
+    if ((!rawText && pendingAttachments.length === 0) || isStreaming || reading || needsTaskChoice) return;
 
     const now = new Date().toISOString();
     const hasSelection = selection.text === draftText && selection.end > selection.start;
@@ -863,6 +939,7 @@ export function ChatWorkspace({
       content: rawText,
       draftContext,
       taskStart: newTask,
+      resumeTaskId,
       correctionDraft: includeEditor && !edit && correctionRequest(rawText) && (!chooseTarget || target === 'editor') ? draftText : undefined,
       attachments: pendingAttachments.length > 0 ? [...pendingAttachments] : undefined,
       createdAt: now,
@@ -871,7 +948,7 @@ export function ChatWorkspace({
     if (userMsg.documentRole === 'discussion' && (!documentState.current || newTask) && !correctionRequest(rawText) && rawText.length > 300 && rawText.includes('\n')) userMsg.documentRole = 'source';
     if (userMsg.documentRole !== 'discussion' || !correctionInput(userMsg, activeSession.messages)) userMsg.correctionDraft = undefined;
     if (chooseTarget && target === 'editor' && userMsg.correctionDraft) userMsg.documentRole = 'editor';
-    if (newTask && !includeEditor) {
+    if ((newTask || switchingTask) && !includeEditor) {
       // Preserve the editor text but detach it from this and subsequent turns.
       setDraftOpen(false);
       setEditSelection(false);
@@ -926,6 +1003,7 @@ export function ChatWorkspace({
                 reasoning: prevEff.reasoning,
                 model: prevEff.model,
                 sources: prevEff.sources,
+                draftOffset: prevEff.draftOffset,
                 interrupted: prevEff.interrupted,
                 searchQuery: targetMsg.searchQuery,
                 createdAt: targetMsg.createdAt,
@@ -948,6 +1026,7 @@ export function ChatWorkspace({
             reasoning: undefined,
             sources: undefined,
             searchQuery: undefined,
+            draftOffset: undefined,
             interrupted: undefined,
             model: status.model,
             versions: nextVersions,
@@ -974,11 +1053,19 @@ export function ChatWorkspace({
 
     const assistantMsgId = `msg_${crypto.randomUUID().slice(0, 12)}`;
     const edited = { content: trimmed, attachments: target.attachments };
-    const taskStart = target.taskStart || startsTask(taskHistory(activeSession.messages.slice(0, userMsgIndex)), edited);
+    const earlier = conversationTasks(activeSession.messages.slice(0, userMsgIndex));
+    const matches = referencedTasks(earlier.groups, trimmed);
+    if (matches && matches.length !== 1) {
+      setChatError(isEn ? 'Specify the earlier topic more precisely.' : 'Bitte benenne das frühere Thema genauer.');
+      return;
+    }
+    const resumeTaskId = matches?.[0] ?? (target.resumeTaskId && !taskReference(target.content) ? target.resumeTaskId : undefined);
+    const taskStart = !resumeTaskId && (target.taskStart || startsTask(earlier.active, edited));
     const updatedUserMsg: ChatMessage = {
       ...target,
       taskStart,
-      ...(taskStart ? { draftContext: undefined, correctionDraft: undefined } : {}),
+      resumeTaskId,
+      ...(taskStart || resumeTaskId ? { draftContext: undefined, correctionDraft: undefined } : {}),
       documentRole: documentRole(edited),
       content: trimmed,
       createdAt: now,
@@ -1020,6 +1107,7 @@ export function ChatWorkspace({
           reasoning: ver.reasoning,
           model: ver.model ?? m.model,
           sources: ver.sources,
+          draftOffset: ver.draftOffset,
           interrupted: ver.interrupted,
           searchQuery: ver.searchQuery,
           activeVersionIndex: clamped,
@@ -1195,8 +1283,13 @@ export function ChatWorkspace({
     content: inputText, attachments: pendingAttachments,
     documentRole: editSelection && selection.text === draftText && selection.end > selection.start ? 'passage' : undefined,
   }), [currentTask, inputText, pendingAttachments, editSelection, selection, draftText]);
-  const newTask = currentTask.length > 0 && (task === 'new' || task === 'auto' && automaticStart);
-  const includeEditor = draftOpen && (!newTask || /\b(?:editor|editorentwurf|editorfenster)\b/i.test(inputText.split(/[:\n]/, 1)[0]));
+  const matches = useMemo(() => task === 'auto' && tasks.size ? referencedTasks(tasks, inputText) : null,
+    [task, tasks, inputText]);
+  const resumeTaskId = task.startsWith('resume:') ? task.slice(7) : matches?.length === 1 ? matches[0] : undefined;
+  const needsTaskChoice = Boolean(matches && matches.length !== 1 || resumeTaskId && !tasks.has(resumeTaskId));
+  const switchingTask = Boolean(resumeTaskId && tasks.get(resumeTaskId) !== currentTask);
+  const newTask = currentTask.length > 0 && (task === 'new' || task === 'auto' && !matches && automaticStart);
+  const includeEditor = draftOpen && !switchingTask && (!newTask || /\b(?:editor|editorentwurf|editorfenster)\b/i.test(inputText.split(/[:\n]/, 1)[0]));
   const draftRequest = !(includeEditor && editSelection) && correctionRequest(inputText);
   const chooseTarget = Boolean(!newTask && includeEditor && draftText && documentState.current && documentState.current !== draftText
     && draftRequest && !draftRequest.pasted && !pendingAttachments.length
@@ -1208,13 +1301,13 @@ export function ChatWorkspace({
   const estimate = useMemo(() => {
     if (!checkingFacts) return null;
     const request: ChatMessage = { role: 'user', content: inputText, id: '', createdAt: '', attachments: pendingAttachments,
-      taskStart: newTask,
+      taskStart: newTask, resumeTaskId,
       correctionDraft: includeEditor && (!chooseTarget || target === 'editor') ? draftText : undefined,
       documentRole: chooseTarget && target === 'editor' ? 'editor' : undefined };
     const text = correctionInput(request, activeSession.messages)?.text ??
       (factPreset ? pendingAttachments.map(f => f.content).join('\n') || inputText : '');
     return text ? estimateResearch(text, researchMode, webSearchEnabled ? searchProviders.length : 0) : null;
-  }, [checkingFacts, chooseTarget, target, factPreset, inputText, pendingAttachments, draftText, includeEditor, newTask, activeSession.messages, researchMode, webSearchEnabled, searchProviders.length]);
+  }, [checkingFacts, chooseTarget, target, factPreset, inputText, pendingAttachments, draftText, includeEditor, newTask, resumeTaskId, activeSession.messages, researchMode, webSearchEnabled, searchProviders.length]);
 
   return (
     <div
@@ -1645,9 +1738,11 @@ export function ChatWorkspace({
                     const isEditing = editingMessageId === msg.id;
                     return (
                       <div key={msg.id} className="group flex flex-col items-end gap-1.5">
-                        {msg.taskStart && <div role="separator" className="flex items-center gap-3 w-full py-2 text-xs text-neutral-500">
+                        {(msg.taskStart || msg.resumeTaskId) && <div role="separator" className="flex items-center gap-3 w-full py-2 text-xs text-neutral-500">
                           <span className="flex-1 border-t border-neutral-300 dark:border-neutral-700" />
-                          {isEn ? 'New task' : 'Neue Aufgabe'}
+                          <span className="max-w-[80%] truncate">{msg.resumeTaskId
+                            ? (isEn ? 'Resumed · ' : 'Fortgesetzt · ') + (titles.get(msg.resumeTaskId) ?? '…')
+                            : (isEn ? 'New task' : 'Neue Aufgabe')}</span>
                           <span className="flex-1 border-t border-neutral-300 dark:border-neutral-700" />
                         </div>}
                         {msg.attachments && msg.attachments.length > 0 && (
@@ -1724,7 +1819,7 @@ export function ChatWorkspace({
 
                   // Assistant turn
                   const eff = getEffectiveAssistantState(msg);
-                  const corrected = splitCorrectedDraftSection(eff.content);
+                  const corrected = eff.interrupted ? null : splitCorrectedDraftSection(eff.content, eff.draftOffset);
                   const isCurrentlyStreamingMsg =
                     isStreaming && streamingSessionId === activeSession.id && idx === activeSession.messages.length - 1;
                   const reasoningExpanded = Boolean(expandedReasoning[msg.id]);
@@ -1757,7 +1852,9 @@ export function ChatWorkspace({
                             <span className="inline-flex items-center gap-1.5">
                               <Globe className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
                               <span>
-                                {isEn ? 'Web Sources' : 'Web-Quellen'} ({eff.sources.length})
+                                {eff.sources.every(source => source.reused)
+                                  ? (isEn ? 'Earlier sources · No new search' : 'Frühere Quellen · Keine neue Suche')
+                                  : (isEn ? 'Web Sources' : 'Web-Quellen')} ({eff.sources.length})
                               </span>
                             </span>
                             {sourcesOpen ? (
@@ -1788,6 +1885,7 @@ export function ChatWorkspace({
                                       <span className="truncate">
                                         [{sIdx + 1}] {host}
                                       </span>
+                                      {src.reused && <span className="shrink-0">{isEn ? 'Reused' : 'Wiederverwendet'}</span>}
                                       <ExternalLink className="w-2.5 h-2.5 shrink-0" />
                                     </div>
                                     <div className="text-xs font-medium text-neutral-900 dark:text-neutral-100 truncate">
@@ -1954,7 +2052,7 @@ export function ChatWorkspace({
                               </span>
                             )}
 
-                            {!corrected && <div className="flex items-center gap-1.5">
+                            {!eff.interrupted && !corrected && <div className="flex items-center gap-1.5">
                               <button
                                 type="button"
                                 onClick={() => onSendToEditor(eff.content)}
@@ -2057,7 +2155,6 @@ export function ChatWorkspace({
                 <button
                   type="button"
                   onClick={() => {
-                    if (searchReady) setWebSearchEnabled(true);
                     setInputText(prev => (isEn ? 'Fact-check this draft:' : 'Prüfe diesen Beitrag auf Fakten:') + '\n\n' + prev);
                     textareaRef.current?.focus();
                   }}
@@ -2082,18 +2179,31 @@ export function ChatWorkspace({
               </div>
 
               {currentTask.length > 0 && (
-                <label className="inline-flex items-center gap-2 text-xs text-neutral-600 dark:text-neutral-300">
+                <label className="flex flex-wrap items-center gap-2 text-xs text-neutral-600 dark:text-neutral-300">
                   {isEn ? 'Context' : 'Kontext'}
-                  <select value={task} onChange={event => {
-                    const value = event.target.value as TaskChoice;
+                  <select value={task} aria-label={isEn ? 'Context' : 'Kontext'} onChange={event => {
+                    const value = event.target.value as Composer['task'];
+                    setDraftTarget(null);
                     changeComposer(c => ({ ...c, task: value }));
-                  }} className="rounded-md border bg-white dark:bg-neutral-950 py-1 px-2">
-                    <option value="auto">{isEn ? 'Automatic' : 'Automatisch'}{inputText.trim() || pendingAttachments.length
-                      ? ' · ' + (automaticStart ? (isEn ? 'New task' : 'Neue Aufgabe') : (isEn ? 'Continue' : 'Fortsetzen')) : ''}</option>
+                  }} className="max-w-[min(100%,22rem)] truncate rounded-md border bg-white dark:bg-neutral-950 py-1 px-2">
+                    <option value="auto">{isEn ? 'Automatic' : 'Automatisch'}{matches
+                      ? (needsTaskChoice ? (isEn ? ' · Select topic' : ' · Thema wählen') : (isEn ? ' · Resume' : ' · Zurück zum Thema'))
+                      : inputText.trim() || pendingAttachments.length
+                        ? ' · ' + (automaticStart ? (isEn ? 'New task' : 'Neue Aufgabe') : (isEn ? 'Continue' : 'Fortsetzen')) : ''}</option>
                     <option value="new">{isEn ? 'New task' : 'Neue Aufgabe'}</option>
                     <option value="continue">{isEn ? 'Continue current task' : 'Bisherige Aufgabe fortsetzen'}</option>
+                    {tasks.size > 1 && <optgroup label={isEn ? 'Resume earlier topic' : 'Früheres Thema fortsetzen'}>
+                      {[...titles].reverse().map(([id, title]) => tasks.get(id) !== currentTask &&
+                        <option key={id} value={'resume:' + id}>{title}</option>)}
+                    </optgroup>}
                   </select>
-                  {newTask && <span>{isEn ? 'Without earlier messages' : 'Ohne frühere Nachrichten'}</span>}
+                  {needsTaskChoice ? <span role="status" className="text-amber-700 dark:text-amber-300">
+                    {matches?.length ? (isEn ? 'Several topics match. Choose one.' : 'Mehrere Themen passen. Bitte eines auswählen.')
+                      : (isEn ? 'No matching topic. Select the context.' : 'Kein eindeutiger Treffer. Bitte Kontext wählen.')}
+                  </span> : newTask ? <span>{isEn ? 'Without earlier messages' : 'Ohne frühere Nachrichten'}</span>
+                    : <span className="min-w-0 flex-1 truncate" title={titles.get(resumeTaskId ?? currentTask[0].id)}>
+                      {titles.get(resumeTaskId ?? currentTask[0].id)}
+                    </span>}
                 </label>
               )}
               {chooseTarget && <label className="flex items-center gap-2 text-xs">
@@ -2225,7 +2335,7 @@ export function ChatWorkspace({
                     ) : (
                       <button
                         type="button"
-                        disabled={reading > 0 || (!inputText.trim() && pendingAttachments.length === 0)}
+                        disabled={needsTaskChoice || reading > 0 || (!inputText.trim() && pendingAttachments.length === 0)}
                         onClick={() => void handleSendMessage()}
                         aria-label={isEn ? 'Send message' : 'Senden'}
                         className="h-8 w-8 rounded-full bg-neutral-950 dark:bg-white text-white dark:text-neutral-950 inline-flex items-center justify-center disabled:opacity-35 disabled:cursor-not-allowed cursor-pointer transition-opacity"

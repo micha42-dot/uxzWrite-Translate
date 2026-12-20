@@ -1,3 +1,4 @@
+import { useHistorySave, type WorkspaceRun } from '../lib/workspaceRun';
 import { useCallback, useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import {
@@ -58,6 +59,7 @@ type OutputViewMode = 'diff' | 'clean' | 'changes';
 type ChangeFilter = 'all' | ChangeCategory;
 
 interface WriteWorkspaceProps {
+  run: WorkspaceRun;
   status: OpenRouterStatus;
   preferences: WritingPreferences;
   sourceText: string;
@@ -95,6 +97,7 @@ const SAMPLE_TEXT_EN =
   'Sam Altman, Dario Amodei, and Elon Musk walk into a bar. Sam immediately orders a round for everyone on credit and promise the bartender the next drink will change the entire world. Dario spends three hours reading the fine print on the coaster, worried that one wrong sip might wipe out humanity. Meanwhile, Elon buys the whole bar, renames it "X-Bar", and fire half the bartenders because apparently nobody really needed stools anyway.';
 
 export function WriteWorkspace({
+  run,
   status,
   preferences,
   sourceText,
@@ -120,7 +123,9 @@ export function WriteWorkspace({
   const isEn = uiLang === 'en';
   const [outputView, setOutputView] = useState<OutputViewMode>('diff');
   const [changeFilter, setChangeFilter] = useState<ChangeFilter>('all');
-  const [instantMode, setInstantMode] = useState(true);
+  const { instantMode, setInstantMode, revision, current, setCompleted } = run;
+  const alternativesRequest = useRef(0);
+  const { save, savedFlag, saving, saveFailed } = useHistorySave(run, refinedText);
   const [chunkingEnabled, setChunkingEnabled] = useState(true);
   const [styleRailOpen, setStyleRailOpen] = useState(false);
   const [instantInfoOpen, setInstantInfoOpen] = useState(false);
@@ -139,7 +144,6 @@ export function WriteWorkspace({
   const [error, setError] = useState<string | null>(null);
   const [isRateLimitError, setIsRateLimitError] = useState(false);
   const [copied, setCopied] = useState(false);
-  const [savedFlag, setSavedFlag] = useState(false);
   const [exportMenuOpen, setExportMenuOpen] = useState(false);
 
   // Sentence alternatives state
@@ -321,7 +325,7 @@ export function WriteWorkspace({
             category: mode === 'correction' ? 'grammatik' : 'stil',
           };
         });
-        onChangeChanges(updated);
+        if (!controller.signal.aborted) onChangeChanges(updated);
       } catch (err) {
         if ((err as Error)?.name !== 'AbortError') {
           // Keep deterministic hunks without failing the main rewrite
@@ -344,6 +348,22 @@ export function WriteWorkspace({
       .join('|');
     return `${termsSig}#${rulesSig}`;
   }, [preferences]);
+
+  useEffect(() => {
+    return () => {
+      abortRef.current?.abort();
+      analyzeAbortRef.current?.abort();
+    };
+  }, [revision]);
+
+  useEffect(() => {
+    if (isStreaming && abortRef.current?.signal.aborted) handleStopStreaming();
+  }, [revision]);
+
+  useEffect(() => {
+    alternativesRequest.current++;
+    setSelectedSentence(null);
+  }, [revision, refinedText]);
 
   const runRewrite = useCallback(
     async (textToProcess: string, lang: SourceLanguageId, rewriteMode: RewriteMode, rewriteStyle: WritingStyleId) => {
@@ -368,6 +388,7 @@ export function WriteWorkspace({
       const signature = `${lang}|${rewriteMode}|${rewriteStyle}|${status.model}|${preferencesSignature}|${textToProcess}`;
       lastTriggeredSignatureRef.current = signature;
 
+      setCompleted(undefined);
       setIsStreaming(true);
       setActiveRunModel(status.model);
       setChunkProgress(null);
@@ -395,10 +416,7 @@ export function WriteWorkspace({
             for (let idx = 0; idx < chunks.length; idx++) {
               const part = outputs[idx];
               if (!part) continue;
-              combined += part;
-              if (idx < chunks.length - 1) {
-                combined += chunks[idx].separatorAfter;
-              }
+              combined += part + chunks[idx].separatorAfter;
             }
             return combined;
           };
@@ -439,6 +457,7 @@ export function WriteWorkspace({
                   onChangeRefinedText(assembleChunks());
                 },
               });
+              if (controller.signal.aborted) return;
               if (!res.ok) {
                 chunkError = res.error;
                 chunkIsRateLimit = Boolean(res.isRateLimit);
@@ -452,7 +471,10 @@ export function WriteWorkspace({
             }
           };
 
-          await Promise.all(Array.from({ length: workerCount }, () => worker()));
+          await Promise.all(Array.from({ length: workerCount }, () => worker().catch(error => {
+            if (!chunkError) throw error;
+          })));
+          if (abortRef.current !== controller) return;
 
           if (chunkError) {
             setError(chunkError);
@@ -550,6 +572,9 @@ export function WriteWorkspace({
         setChunkProgress(null);
 
         if (finalText.trim().length > 0) {
+          if (controller.signal.aborted) return;
+          onChangeRefinedText(finalText);
+          setCompleted(revision);
           await classifyHunks(textToProcess, finalText);
         }
       } catch (err) {
@@ -577,6 +602,8 @@ export function WriteWorkspace({
       status.model,
       status.dualReviewEnabled,
       status.secondaryModel,
+      revision,
+      setCompleted,
       chunkingEnabled,
       preferences,
       preferencesSignature,
@@ -587,7 +614,7 @@ export function WriteWorkspace({
   );
 
   const handleVerifyCurrent = useCallback(async () => {
-    if (!status.configured || !refinedText.trim() || isStreaming) return;
+    if (!current || !status.configured || !refinedText.trim() || isStreaming) return;
 
     if (abortRef.current) {
       abortRef.current.abort();
@@ -596,6 +623,7 @@ export function WriteWorkspace({
     abortRef.current = controller;
 
     const verifyModel = status.dualReviewEnabled ? (status.secondaryModel || status.model) : status.model;
+    setCompleted(undefined);
     setIsStreaming(true);
     setActiveRunPhase('verify');
     setActiveRunModel(verifyModel);
@@ -625,6 +653,7 @@ export function WriteWorkspace({
         },
       });
 
+      if (controller.signal.aborted) return;
       setRateLimitNotice(null);
       setIsStreaming(false);
       setActiveRunPhase(null);
@@ -638,6 +667,7 @@ export function WriteWorkspace({
 
       if (result.text.trim().length > 0) {
         onChangeRefinedText(result.text);
+        setCompleted(revision);
         await classifyHunks(sourceText, result.text);
       }
     } catch (err) {
@@ -669,6 +699,9 @@ export function WriteWorkspace({
     mode,
     style,
     preferences,
+    current,
+    revision,
+    setCompleted,
     isStreaming,
     onChangeRefinedText,
     classifyHunks,
@@ -817,7 +850,8 @@ export function WriteWorkspace({
 
   async function handleSaveCurrent() {
     if (!sourceText.trim() || !refinedText.trim()) return;
-    await onSaveHistory({
+    if (isStreaming) return;
+    await save(() => onSaveHistory({
       sourceText,
       refinedText,
       sourceLang,
@@ -825,13 +859,12 @@ export function WriteWorkspace({
       style,
       model: status.model,
       changes,
-    });
-    setSavedFlag(true);
-    setTimeout(() => setSavedFlag(false), 1800);
+    }));
   }
 
   async function handleSelectSentence(span: { start: number; end: number; text: string }) {
     if (isStreaming || !status.configured) return;
+    const request = ++alternativesRequest.current;
     setSelectedSentence(span);
     setAlternatives([]);
     setAlternativesError(null);
@@ -847,24 +880,26 @@ export function WriteWorkspace({
         model: status.model,
         preferences,
       });
+      if (request !== alternativesRequest.current) return;
       if (!result.ok) {
         setAlternativesError(result.error);
       } else {
         setAlternatives(result.alternatives);
       }
     } catch {
+      if (request !== alternativesRequest.current) return;
       setAlternativesError(
         isEn
           ? 'Network error while loading alternatives.'
           : 'Netzwerkfehler beim Laden von Alternativen.'
       );
     } finally {
-      setAlternativesLoading(false);
+      if (request === alternativesRequest.current) setAlternativesLoading(false);
     }
   }
 
   function handleApplyAlternative(replacement: string) {
-    if (!selectedSentence) return;
+    if (!selectedSentence || refinedText.slice(selectedSentence.start, selectedSentence.end) !== selectedSentence.text) return;
     const updated =
       refinedText.slice(0, selectedSentence.start) +
       replacement +
@@ -1083,7 +1118,7 @@ export function WriteWorkspace({
           <div ref={instantInfoRef} className="relative inline-flex items-center gap-1">
             <button
               type="button"
-              onClick={() => setInstantMode((v) => !v)}
+              onClick={() => setInstantMode(!instantMode)}
               aria-pressed={instantMode}
               className={`px-3 py-1.5 text-xs font-medium rounded-md border transition-all duration-150 whitespace-nowrap shrink-0 cursor-pointer ${
                 instantMode
@@ -1273,6 +1308,13 @@ export function WriteWorkspace({
             />
           </div>
 
+          {refinedText && !isStreaming && (!current || saveFailed) && (
+            <p role="status" className="px-5 py-2 text-xs text-amber-800 dark:text-amber-300">
+              {saveFailed
+                ? (isEn ? 'Save not confirmed. Please retry.' : 'Speichern nicht bestätigt. Bitte erneut versuchen.')
+                : (isEn ? 'Previous or incomplete result. Run again before saving.' : 'Frühere oder unvollständige Fassung. Vor dem Sichern erneut ausführen.')}
+            </p>
+          )}
           <div className="h-11 px-5 border-t border-neutral-200 dark:border-neutral-800 flex items-center justify-between gap-3 text-xs text-neutral-500 dark:text-neutral-400 shrink-0">
             <div className="flex items-center gap-2 tabular-nums">
               <span>
@@ -1750,6 +1792,7 @@ export function WriteWorkspace({
                   {status.configured && (
                     <button
                       type="button"
+                      disabled={!current}
                       onClick={handleVerifyCurrent}
                       className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-neutral-700 dark:text-neutral-300 hover:text-neutral-950 dark:hover:text-white hover:bg-neutral-100 dark:hover:bg-neutral-800 rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
                     >
@@ -1760,6 +1803,7 @@ export function WriteWorkspace({
 
                   <button
                     type="button"
+                    disabled={!current || saving}
                     onClick={handleSaveCurrent}
                     className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-neutral-600 dark:text-neutral-300 hover:bg-neutral-100 dark:hover:bg-neutral-800 rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
                   >

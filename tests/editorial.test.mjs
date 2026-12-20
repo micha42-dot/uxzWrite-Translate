@@ -89,6 +89,7 @@ test('resume reuses completed claims only in the same scope and within 24 hours'
   const fail = async () => assert.fail('Unexpected provider call');
   const checked = await checkFacts(article, { ...f, journal: restored, search: fail, request: fail });
   assert.match(checked.notes, /Belegt/);
+  assert.equal(checked.sources[0].reused, true);
   assert.equal(researchJournal('session B', raw).records.size, 0);
   assert.equal(researchJournal('session A', JSON.stringify({ ...JSON.parse(raw), created: 0 })).records.size, 0);
   const requested = [];

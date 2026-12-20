@@ -1,4 +1,5 @@
-import { Suspense, lazy, useCallback, useEffect, useState } from 'react';
+import { useWorkspaceRun } from './lib/workspaceRun';
+import { Suspense, lazy, useCallback, useEffect, useRef, useState } from 'react';
 import type { Session } from '@supabase/supabase-js';
 import { AuthScreen } from './components/AuthScreen';
 import { OpenRouterDrawer } from './components/OpenRouterDrawer';
@@ -28,6 +29,7 @@ const TeamAdminModal = lazy(() =>
 );
 import {
   clearAllLocalData,
+  resetPersonalAccountData,
   clearHistoryEntries,
   deleteHistoryEntry,
   fetchHistoryEntries,
@@ -141,6 +143,7 @@ export default function App() {
   const [editorBackup, setEditorBackup] = useState<{ text: string; refined: string; changes: ChangeItem[] } | null>(null);
   const [memoryEpoch, setMemoryEpoch] = useState(0);
   const account = authSession?.user.id ?? 'local';
+  const activeAccount = useRef(account);
   const [refinedText, setRefinedText] = useState('');
   const [sourceLang, setSourceLang] = useState<SourceLanguageId>('auto');
   const [mode, setMode] = useState<RewriteMode>('style');
@@ -154,6 +157,10 @@ export default function App() {
   const [translateTargetLang, setTranslateTargetLang] = useState<TargetLanguageId>('en-US');
   const [translateTone, setTranslateTone] = useState<TranslationTone>('neutral');
   const [translateChanges, setTranslateChanges] = useState<ChangeItem[]>([]);
+  const instant = preferences.settings?.defaultInstantMode ?? true;
+  const settings = [account, status.provider, status.model, status.secondaryModel, status.dualReviewEnabled, preferences];
+  const writeRun = useWorkspaceRun(instant, [sourceText, sourceLang, mode, style, ...settings]);
+  const translateRun = useWorkspaceRun(instant, [translateSourceText, translateSourceLang, translateTargetLang, translateTone, ...settings]);
 
   useEffect(() => {
     document.documentElement.classList.toggle('dark', darkMode);
@@ -206,12 +213,14 @@ export default function App() {
   }
 
   const fetchStatusAndHistory = useCallback(async () => {
+    const owner = activeAccount.current;
     try {
       const [s, h, p] = await Promise.all([
         fetchOpenRouterStatus(),
         fetchHistoryEntries(),
         fetchWritingPreferences(),
       ]);
+      if (activeAccount.current !== owner) return;
       setStatus(s);
       setHistory(h);
       setPreferences(p);
@@ -288,14 +297,9 @@ export default function App() {
   const isAuthReady = !supabaseMode || Boolean(authSession && teamProfile?.approved);
 
   useEffect(() => {
-    if (!isAuthReady) return;
-    fetchStatusAndHistory();
-  }, [isAuthReady, fetchStatusAndHistory]);
-
-  async function handleSignOut() {
-    await clearSupabaseLocalAuth();
-    setAuthSession(null);
-    setTeamProfile(null);
+    if (activeAccount.current === account) return;
+    activeAccount.current = account;
+    // Also cover expiry and sign-out in another browser tab.
     setTeamAdminOpen(false);
     setSettingsOpen(false);
     setHistory([]);
@@ -306,6 +310,19 @@ export default function App() {
     setTranslateSourceText('');
     setTranslateTargetText('');
     setTranslateChanges([]);
+    setPreferences({ terms: [], rules: [] });
+    writeRun.setCompleted(undefined);
+    translateRun.setCompleted(undefined);
+  }, [account, writeRun.setCompleted, translateRun.setCompleted]);
+
+  useEffect(() => {
+    if (isAuthReady) void fetchStatusAndHistory();
+  }, [account, isAuthReady, fetchStatusAndHistory]);
+
+  async function handleSignOut() {
+    await clearSupabaseLocalAuth();
+    setAuthSession(null);
+    setTeamProfile(null);
   }
 
   useEffect(() => {
@@ -331,8 +348,8 @@ export default function App() {
     model: string;
     changes: ChangeItem[];
   }) {
-    const entries = await saveHistoryEntry(payload);
-    setHistory(entries);
+    const entries = await saveHistoryEntry(payload, account);
+    if (activeAccount.current === account) setHistory(entries);
   }
 
   async function handleDeleteHistoryEntry(id: string) {
@@ -351,14 +368,27 @@ export default function App() {
     setPreferences(saved);
   }
 
+  async function handleResetPersonalAccount() {
+    const reset = await resetPersonalAccountData(account);
+    if (activeAccount.current !== account) throw new Error('Session changed');
+    if (reset.history) setHistory([]);
+    if (reset.chats) setMemoryEpoch(epoch => epoch + 1);
+    if (reset.preferences) setPreferences(reset.preferences);
+    const failed = [];
+    if (!reset.history) failed.push(uiLang === 'en' ? 'history' : 'Verlauf');
+    if (!reset.chats) failed.push('Chats');
+    if (!reset.preferences) failed.push(uiLang === 'en' ? 'preferences' : 'Einstellungen');
+    return failed;
+  }
+
   async function handleClearAllLocalData() {
     const reset = await clearAllLocalData();
-    try { localStorage.removeItem('uxz_editorial_v1_' + account); } catch { /* browser storage blocked */ }
+    localStorage.removeItem('uxz_editorial_v1_' + account);
     setMemoryEpoch(epoch => epoch + 1);
     setEditorBackup(null);
     setStatus(reset.status);
     setPreferences(reset.preferences);
-    setHistory([]);
+    setHistory(await fetchHistoryEntries());
     setSourceText('');
     setRefinedText('');
     setChanges([]);
@@ -431,12 +461,14 @@ export default function App() {
 
   function handleLoadHistoryEntry(entry: HistoryEntry) {
     if (entry.task === 'translate' && entry.targetLang) {
+      translateRun.setCompleted(undefined);
       setTranslateSourceText(entry.sourceText);
       setTranslateTargetText(entry.refinedText);
       setTranslateSourceLang(entry.sourceLang);
       setTranslateTargetLang(entry.targetLang);
       setActiveTab('translate');
     } else {
+      writeRun.setCompleted(undefined);
       setSourceText(entry.sourceText);
       setRefinedText(entry.refinedText);
       setSourceLang(entry.sourceLang);
@@ -516,6 +548,7 @@ export default function App() {
         )}
         {activeTab === 'editor' && (
           <WriteWorkspace
+            run={writeRun}
             status={status}
             preferences={preferences}
             sourceText={sourceText}
@@ -541,6 +574,7 @@ export default function App() {
 
         {activeTab === 'translate' && (
           <TranslateWorkspace
+            run={translateRun}
             status={status}
             preferences={preferences}
             sourceText={translateSourceText}
@@ -682,6 +716,8 @@ export default function App() {
       )}
 
       <OpenRouterDrawer
+        key={account}
+        onResetPersonalAccount={handleResetPersonalAccount}
         open={settingsOpen}
         initialTab={settingsTab}
         additionalSearchProviders={preferences.settings?.additionalSearchProviders ?? []}

@@ -1,3 +1,4 @@
+import { streamCompletion } from './supabase/functions/_shared/streamCompletion.ts';
 import { CHAT_PAGE_SIZE, compareChats } from './src/lib/chatPages.ts';
 import { CORRECTION_OUTPUT_INSTRUCTION } from './src/lib/correctedDraft.ts';
 import { searchLangSearch } from './supabase/functions/_shared/langSearch.ts';
@@ -849,18 +850,16 @@ function getHistoryFilePath(sid: string): string {
 function readHistory(sid: string): HistoryEntry[] {
   const filePath = getHistoryFilePath(sid);
   if (!fs.existsSync(filePath)) return [];
-  try {
-    const raw = fs.readFileSync(filePath, 'utf8');
-    const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? (parsed as HistoryEntry[]) : [];
-  } catch {
-    return [];
-  }
+  const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+  if (!Array.isArray(parsed)) throw new Error('Invalid history');
+  return parsed as HistoryEntry[];
 }
 
 function writeHistory(sid: string, entries: HistoryEntry[]) {
   const filePath = getHistoryFilePath(sid);
-  fs.writeFileSync(filePath, JSON.stringify(entries.slice(0, 50)), 'utf8');
+  const temporary = filePath + '.tmp';
+  fs.writeFileSync(temporary, JSON.stringify(entries.slice(0, 50)), 'utf8');
+  fs.renameSync(temporary, filePath);
 }
 
 interface StoredProtectedTerm {
@@ -1600,6 +1599,7 @@ function chatSources(raw: unknown): ChatSearchSource[] | undefined {
   if (!Array.isArray(raw)) return;
   // A full fact check can cite multiple independent sets of search results.
   return raw.filter(s => s && typeof s.url === 'string').map(s => ({
+    reused: s.reused === true || undefined,
     title: String(s.title || s.url).slice(0, 200),
     url: s.url.slice(0, 1000),
     snippet: String(s.snippet || '').slice(0, 500),
@@ -1649,6 +1649,7 @@ function sanitizeChatSession(raw: unknown): ChatSession | null {
       const versions = keptVersions.length
         ? keptVersions.map((v) => ({
               content: typeof v.content === 'string' ? v.content : '',
+              draftOffset: typeof v.draftOffset === 'number' ? v.draftOffset : undefined,
               interrupted: v.interrupted === true || undefined,
               searchQuery: typeof v.searchQuery === 'string' ? v.searchQuery.slice(0, 300) : undefined,
               reasoning: typeof v.reasoning === 'string' ? v.reasoning.slice(0, 40000) : undefined,
@@ -1668,9 +1669,12 @@ function sanitizeChatSession(raw: unknown): ChatSession | null {
         sources,
         searchQuery,
         attachments,
+        draftOffset: typeof m.draftOffset === 'number' ? m.draftOffset : undefined,
         interrupted: m.interrupted === true || undefined,
         correctionDraft: typeof m.correctionDraft === 'string' ? m.correctionDraft : undefined,
         taskStart: role === 'user' && typeof m.taskStart === 'boolean' ? m.taskStart : undefined,
+        resumeTaskId: role === 'user' && typeof m.resumeTaskId === 'string' && m.resumeTaskId.length <= 80
+          ? m.resumeTaskId : undefined,
         documentRole: ['source', 'editor', 'passage', 'discussion', 'saved', 'decision'].includes(String(m.documentRole))
           ? m.documentRole as NonNullable<ChatSession['messages'][number]['documentRole']> : undefined,
         researchMode: m.researchMode === 'deep' ? 'deep' as const : m.researchMode === 'quick' ? 'quick' as const : undefined,
@@ -1685,6 +1689,7 @@ function sanitizeChatSession(raw: unknown): ChatSession | null {
   return {
     id,
     title,
+    applyPreferences: obj.applyPreferences !== false,
     systemPrompt: typeof obj.systemPrompt === 'string' ? obj.systemPrompt.slice(0, 4000) : undefined,
     temperature:
       typeof obj.temperature === 'number' && Number.isFinite(obj.temperature)
@@ -2701,6 +2706,7 @@ async function startServer() {
       res.flushHeaders?.();
 
       const reader = upstream.body.getReader();
+      const completion = streamCompletion();
       const decoder = new TextDecoder('utf-8');
       let buffer = '';
 
@@ -2716,10 +2722,8 @@ async function startServer() {
           const line = rawLine.trim();
           if (!line || !line.startsWith('data:')) continue;
           const payload = line.slice(5).trim();
-          if (payload === '[DONE]') {
-            res.write(`data: ${JSON.stringify({ done: true, model: targetModel })}\n\n`);
-            continue;
-          }
+          completion.observe(payload);
+          if (payload === '[DONE]') continue;
 
           try {
             if (protocol === 'anthropic') {
@@ -2761,7 +2765,7 @@ async function startServer() {
       }
 
       if (!res.writableEnded) {
-        res.write(`data: ${JSON.stringify({ done: true, model: targetModel })}\n\n`);
+        res.write(`data: ${JSON.stringify(completion.complete() ? { done: true, model: targetModel } : { error: 'Unvollständige Antwort.' })}\n\n`);
         res.end();
       }
     } catch (err) {
@@ -3082,7 +3086,7 @@ async function startServer() {
     const { sourceText, refinedText, sourceLang, targetLang, task, mode, style, model, changes } =
       req.body as Partial<HistoryEntry>;
 
-    if (!sourceText || !refinedText) {
+    if (typeof sourceText !== 'string' || typeof refinedText !== 'string' || !sourceText || !refinedText) {
       res.status(400).json({ error: 'Quell- und Zieltext sind erforderlich.' });
       return;
     }
@@ -3093,6 +3097,8 @@ async function startServer() {
       existing.length > 0 &&
       existing[0].sourceText === sourceText &&
       existing[0].refinedText === refinedText &&
+      existing[0].sourceLang === sourceLang &&
+      existing[0].model === model &&
       existing[0].style === style &&
       existing[0].mode === mode &&
       existing[0].task === task &&
@@ -3104,15 +3110,15 @@ async function startServer() {
 
     const entry: HistoryEntry = {
       id: crypto.randomUUID(),
-      sourceText: sourceText.slice(0, 40000),
-      refinedText: refinedText.slice(0, 40000),
+      sourceText,
+      refinedText,
       sourceLang: sourceLang || 'auto',
       targetLang: typeof targetLang === 'string' && VALID_TARGET_LANGS.has(targetLang) ? targetLang : undefined,
       task: task === 'translate' ? 'translate' : 'rewrite',
       mode: mode === 'correction' ? 'correction' : 'style',
       style: style || 'ausgewogen',
       model: model || DEFAULT_MODEL,
-      changes: Array.isArray(changes) ? changes.slice(0, 100) : undefined,
+      changes: Array.isArray(changes) ? changes : undefined,
       createdAt: new Date().toISOString(),
     };
 
@@ -3405,6 +3411,7 @@ async function startServer() {
       res.flushHeaders?.();
 
       const reader = upstream.body.getReader();
+      const completion = streamCompletion();
       const decoder = new TextDecoder('utf-8');
       let buffer = '';
       let insideThinkTag = false;
@@ -3468,14 +3475,8 @@ async function startServer() {
           const line = rawLine.trim();
           if (!line || !line.startsWith('data:')) continue;
           const payload = line.slice(5).trim();
-          if (payload === '[DONE]') {
-            if (tagCarry) {
-              res.write(`data: ${JSON.stringify(insideThinkTag ? { reasoningDelta: tagCarry } : { delta: tagCarry })}\n\n`);
-              tagCarry = '';
-            }
-            res.write(`data: ${JSON.stringify({ done: true, model: targetModel })}\n\n`);
-            continue;
-          }
+          completion.observe(payload);
+          if (payload === '[DONE]') continue;
 
           try {
             if (protocol === 'anthropic') {
@@ -3527,7 +3528,7 @@ async function startServer() {
       }
 
       if (!res.writableEnded) {
-        res.write(`data: ${JSON.stringify({ done: true, model: targetModel })}\n\n`);
+        res.write(`data: ${JSON.stringify(completion.complete() ? { done: true, model: targetModel } : { error: 'Unvollständige Antwort.' })}\n\n`);
         res.end();
       }
     } catch (err) {
@@ -3572,6 +3573,13 @@ async function startServer() {
       return;
     }
     const existing = readChats(sid);
+    const current = existing.find(row => row.id === paramId);
+    const expected = req.headers['x-uxz-chat-version'];
+    if (expected !== (current?.updatedAt ?? 'new') || !Number.isFinite(Date.parse(candidate.updatedAt))
+        || (current && Date.parse(candidate.updatedAt) <= Date.parse(current.updatedAt))) {
+      res.status(409).json({ error: 'Chat wurde zwischenzeitlich geändert.' });
+      return;
+    }
     const next = [candidate, ...existing.filter((s) => s.id !== paramId)];
     writeChats(sid, next);
     res.json({ session: candidate, sessions: next.slice(0, 40) });

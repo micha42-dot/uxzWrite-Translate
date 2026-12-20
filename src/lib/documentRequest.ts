@@ -14,11 +14,22 @@ export function isDocumentCorrection(instruction: string): boolean {
     || /^(?:kannst du|würdest du|could you|can you)\b.*\b(?:korrigieren|lektorieren|überarbeiten|proofread|correct|revise)\b/i.test(command);
 }
 
+// An explicit return cue directs the conversation. Only the instruction after
+// the cue should be parsed as a document request or a confirmation.
+export function taskReference(content: string) {
+  const match = content.trim().match(/^(?:bitte\s+)?(?:zurück (?:zu|zum|zur)|back to|return to)\s+([^:\n!?]{1,100}?)(?:\s*(?::|\n|[–—]|[.,]\s+)\s*([\s\S]*)|[.!?]?)$/i);
+  if (!match) return null;
+  if (/^(?:(?:der|dem|the)\s+)?(?:(?:ursprünglichen|letzten|vorherigen|previous|original)\s+)?(?:version|fassung|original|originaltext|auswahl|editor|draft)\b/i.test(match[1])) return null;
+  const subject = match[1].replace(/^(?:(?:dem|der|the)\s+)?(?:artikel|text|thema|beitrag|entwurf|article|draft|topic)\s+(?:über|zu[mr]?|on|about)\s+/i, '').trim();
+  return { subject, instruction: match[2]?.trim() ?? '' };
+}
+
 export function correctionRequest(content: string) {
+  content = taskReference(content)?.instruction ?? content;
   const separator = content.search(/[\r\n]|:(?=\s|$)/);
   const first = (separator >= 0 ? content.slice(0, separator) : content).trim();
   if (isDocumentCorrection(first)) {
-    if (content[separator] === ':' && (/\b(?:wichtig|bitte beachten|hinweis|vorgabe|important|note)$/i.test(first)
+    if (content[separator] === ':' && (/\b(?:wichtig|achtung|bitte beachten|hinweis|vorgabe|beachte|wichtig dabei|important|note|caution)$/i.test(first)
       || isFactCheck(first) && !content.includes('\n') && content.slice(separator + 1).trim().endsWith('?'))) {
       const [instruction, ...body] = content.split(/\r?\n/);
       return { instruction, pasted: body.join('\n').trim() };
